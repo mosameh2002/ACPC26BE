@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "node --watch src/server.js",
-    "start": "node src/server.js",
+    "start": "node src/start.js",
+    "init": "node src/bootstrap.js",
     "preview": "node src/preview.js",
     "test": "node --test test/*.test.js"
   },

@@ -2,13 +2,18 @@ import express from 'express'
 import cors from 'cors'
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { randomBytes, randomInt, randomUUID } from 'node:crypto'
+import { projectDirectory, resolveDataFile } from './config.js'
+import { createLoginThrottle } from './login-throttle.js'
 
 const app = express()
 const port = Number(process.env.PORT ?? 3001)
-const projectDirectory = fileURLToPath(new URL('../', import.meta.url))
-const dataFile = process.env.DATA_FILE ? path.resolve(process.env.DATA_FILE) : path.join(projectDirectory, 'data.json')
+if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('PORT must be an integer between 0 and 65535')
+const host = process.env.HOST || '0.0.0.0'
+const trustProxy = process.env.TRUST_PROXY ?? '0'
+if (!['0', '1'].includes(trustProxy)) throw new Error('TRUST_PROXY must be 0 (direct access) or 1 (one trusted reverse proxy)')
+const dataFile = resolveDataFile()
+const loginThrottle = process.env.NODE_ENV === 'production' ? createLoginThrottle() : undefined
 const sessions = new Map()
 const sessionDuration = 12 * 60 * 60 * 1000
 const roles = ['admin', 'usher', 'volunteer']
@@ -111,6 +116,8 @@ const validatePerson = (body, db, defaultRole) => {
 }
 
 app.disable('x-powered-by')
+// Forwarding is opt-in and safe only when direct access bypassing the proxy is blocked.
+app.set('trust proxy', trustProxy === '1' ? 1 : false)
 app.use(cors())
 app.use(express.json({ limit: '100kb' }))
 app.use('/api', (_request, response, next) => {
@@ -121,7 +128,20 @@ app.get('/api/health', (_request, response) => {
   readDb()
   response.json({ status: 'ok', service: 'acpc-movement-backend', timestamp: stamp() })
 })
-app.post('/api/login', (request, response) => {
+app.post('/api/login', (request, response, next) => {
+  if (loginThrottle) {
+    const ip = request.ip || request.socket.remoteAddress || 'unknown'
+    const retryAfter = loginThrottle.retryAfter(ip)
+    if (retryAfter) {
+      response.setHeader('Retry-After', String(retryAfter))
+      return response.status(429).json({ error: 'Too many failed sign-in attempts. Please wait and try again.' })
+    }
+    response.once('finish', () => {
+      if (response.statusCode === 400 || response.statusCode === 401) loginThrottle.recordFailure(ip)
+    })
+  }
+  next()
+}, (request, response) => {
   const body = request.body ?? {}
   if (!roles.includes(body.role) || typeof body.passcode !== 'string') fail(400, 'Role and passcode are required')
   const person = readDb().people.find((item) => item.role === body.role && String(item.passcode) === body.passcode.trim())
@@ -303,7 +323,7 @@ app.post('/api/emergency', allow('admin'), (request, response) => {
   response.json({ active: db.emergency })
 })
 app.use('/api', (_request, response) => response.status(404).json({ error: 'Endpoint not found' }))
-const frontendDirectory = path.resolve(projectDirectory, '../acpc-movement-frontend/dist')
+const frontendDirectory = process.env.FRONTEND_DIR ? path.resolve(process.env.FRONTEND_DIR) : path.resolve(projectDirectory, '../acpc-movement-frontend/dist')
 if (fs.existsSync(path.join(frontendDirectory, 'index.html'))) {
   app.use(express.static(frontendDirectory))
   app.use((request, response, next) => {
@@ -319,6 +339,20 @@ app.use((error, _request, response, _next) => {
 
 // Fail at startup if the configured data file cannot be read.
 readDb()
-const server = app.listen(port, () => {
+const server = app.listen(port, host, () => {
   console.log(`Backend listening on http://localhost:${server.address().port}`)
 })
+let shuttingDown = false
+const shutdown = () => {
+  if (shuttingDown) return
+  shuttingDown = true
+  const deadline = setTimeout(() => { server.closeAllConnections(); process.exit(1) }, 10_000)
+  deadline.unref()
+  server.close((error) => {
+    clearTimeout(deadline)
+    sessions.clear()
+    process.exit(error ? 1 : 0)
+  })
+}
+process.on('SIGTERM', shutdown)
+process.on('SIGINT', shutdown)

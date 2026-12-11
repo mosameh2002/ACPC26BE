@@ -20,7 +20,7 @@ const seed = () => ({
   requests: [], emergency: false, events: [],
 })
 
-async function fixture(t, data = seed(), entrypoint = serverFile) {
+async function fixture(t, data = seed(), entrypoint = serverFile, environment = {}) {
   const temporaryRoot = path.resolve(os.tmpdir())
   const directory = await fs.mkdtemp(path.join(temporaryRoot, 'acpc-backend-test-'))
   const dataFile = path.join(directory, 'data.json')
@@ -43,7 +43,7 @@ async function fixture(t, data = seed(), entrypoint = serverFile) {
   const start = () => {
     child = spawn(process.execPath, [entrypoint], {
       cwd: directory, windowsHide: true,
-      env: { ...process.env, PORT: '0', DATA_FILE: dataFile },
+      env: { ...process.env, NODE_ENV: 'test', PORT: '0', DATA_FILE: dataFile, TRUST_PROXY: '0', ...environment },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     return new Promise((resolve, reject) => {
@@ -61,10 +61,10 @@ async function fixture(t, data = seed(), entrypoint = serverFile) {
     })
   }
   let base = await start()
-  const request = async (url, { method = 'GET', token, body, rawBody } = {}) => {
+  const request = async (url, { method = 'GET', token, body, rawBody, headers = {} } = {}) => {
     const response = await fetch(`${base}/api${url}`, {
       method,
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body !== undefined || rawBody !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+      headers: { ...headers, ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body !== undefined || rawBody !== undefined ? { 'Content-Type': 'application/json' } : {}) },
       body: rawBody ?? (body === undefined ? undefined : JSON.stringify(body)),
     })
     return { status: response.status, body: await response.json(), headers: response.headers }
@@ -101,6 +101,60 @@ test('sessions authenticate all data operations and never expose stored passcode
   assert.equal((await request('/emergency', { method: 'POST', token: usher, body: { active: true } })).status, 403)
   assert.equal((await request('/logout', { method: 'POST', token })).status, 200)
   assert.equal((await request('/state', { token })).status, 401)
+})
+
+test('production rejects repeated failed logins despite forged forwarding headers and successful intervening logins', async (t) => {
+  const { request, login } = await fixture(t, seed(), serverFile, { NODE_ENV: 'production' })
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const result = await request('/login', {
+      method: 'POST', body: { role: 'admin', passcode: 'wrong' }, headers: { 'X-Forwarded-For': `192.0.2.${attempt + 1}` },
+    })
+    assert.equal(result.status, 401)
+    if (attempt === 3) await login('usher')
+  }
+  const blocked = await request('/login', {
+    method: 'POST', body: { role: 'admin', passcode: 'admin-test' }, headers: { 'X-Forwarded-For': '198.51.100.200' },
+  })
+  assert.equal(blocked.status, 429)
+  assert.ok(Number(blocked.headers.get('retry-after')) > 0)
+  assert.ok(Number(blocked.headers.get('retry-after')) <= 900)
+  assert.equal((await request('/health')).status, 200)
+})
+
+test('explicit trusted proxy separates client failure limits and uses only the nearest forwarded address', async (t) => {
+  const { request } = await fixture(t, seed(), serverFile, { NODE_ENV: 'production', TRUST_PROXY: '1' })
+  for (let i = 0; i < 10; i += 1) {
+    const attempt = await request('/login', { method: 'POST', body: { role: 'admin', passcode: 'wrong' }, headers: { 'X-Forwarded-For': `198.51.100.${i}, 192.0.2.1` } })
+    assert.equal(attempt.status, 401)
+  }
+  const blocked = await request('/login', { method: 'POST', body: { role: 'admin', passcode: 'admin-test' }, headers: { 'X-Forwarded-For': '198.51.100.99, 192.0.2.1' } })
+  assert.equal(blocked.status, 429)
+  const other = await request('/login', { method: 'POST', body: { role: 'admin', passcode: 'admin-test' }, headers: { 'X-Forwarded-For': '192.0.2.2' } })
+  assert.equal(other.status, 200)
+})
+
+test('production entry bootstraps fresh data and preserves accounts and passcodes across restart', async (t) => {
+  const entrypoint = fileURLToPath(new URL('../src/start.js', import.meta.url))
+  const { request, restart, readData } = await fixture(t, null, entrypoint, {
+    NODE_ENV: 'production', INITIAL_ADMIN_NAME: 'Production Admin', INITIAL_ADMIN_PASSCODE: '0042', HOST: '127.0.0.1',
+  })
+  const signIn = async (role, passcode) => {
+    const result = await request('/login', { method: 'POST', body: { role, passcode } })
+    assert.equal(result.status, 200)
+    return result.body.token
+  }
+  const admin = await signIn('admin', '0042')
+  const initial = await request('/state', { token: admin })
+  assert.equal(initial.body.people.length, 1)
+  assert.deepEqual(initial.body.requests, [])
+  const added = await request('/people', { method: 'POST', token: admin, body: { name: 'Contest Volunteer', role: 'volunteer', gender: 'Male' } })
+  assert.equal(added.status, 201)
+  const stored = await readData()
+  await restart()
+  assert.deepEqual(await readData(), stored)
+  await signIn('admin', '0042')
+  await signIn('volunteer', added.body.passcode)
+  assert.equal((await request('/state', { token: admin })).status, 401)
 })
 
 test('movement lifecycle balances matching volunteers and persists authorized transitions', async (t) => {

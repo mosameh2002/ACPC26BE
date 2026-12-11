@@ -4,3 +4,9 @@ node_modules/
 *.tmp
 coverage/
 preview-data.json
+data.json
+data/
+backups/
+*.bak
+*.backup
+*.log
