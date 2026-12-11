@@ -69,3 +69,26 @@ test('expired push subscriptions are removed and account reassignment cannot rec
   let sends = 0; const rebound = createDeliveryWorker(store, { send: async () => { sends++ } })
   await rebound.tick(); rebound.stop(); assert.equal(sends, 0); assert.deepEqual(store.read().outbox, [])
 })
+test('an emergency reaches many devices in batches, in order per device, with failures isolated', async () => {
+  const store = memory(seed()); await ensurePushKeys(store)
+  const db = store.read()
+  const devices = Array.from({ length: 60 }, (_, i) => ({ id: `s${i}`, personId: 'mc', subscription: { endpoint: String(i) } }))
+  db.subscriptions = devices
+  db.notifications = ['first', 'second'].map((id) => ({ id, personId: 'mc', title: id, body: id, kind: 'emergency', createdAt: new Date().toISOString() }))
+  db.outbox = db.notifications.flatMap((n) => devices.map((s) => ({ id: `${n.id}-${s.id}`, notificationId: n.id, subscriptionId: s.id, personId: 'mc', attempts: 0, nextAttempt: 0 })))
+  await store.save(db)
+  const received = new Map(); let active = 0, peak = 0
+  const worker = createDeliveryWorker(store, { send: async (subscription, payload) => {
+    active += 1; peak = Math.max(peak, active); await new Promise((resolve) => setTimeout(resolve, 2)); active -= 1
+    if (subscription.endpoint === '7') throw { statusCode: 410 }
+    if (subscription.endpoint === '8') throw { statusCode: 503 }
+    received.set(subscription.endpoint, [...(received.get(subscription.endpoint) || []), JSON.parse(payload).id])
+  } })
+  await worker.tick(); worker.stop()
+  assert.equal(received.size, 58)
+  for (const ids of received.values()) assert.deepEqual(ids, ['first', 'second'])
+  assert.equal(peak, 25)
+  const after = store.read()
+  assert.equal(after.subscriptions.some((s) => s.id === 's7'), false)
+  assert.deepEqual(after.outbox.map((j) => [j.subscriptionId, j.attempts]), [['s8', 1], ['s8', 1]])
+})

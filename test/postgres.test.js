@@ -26,8 +26,8 @@ test('PostgreSQL import, exclusive writer, concurrent changes, transaction rollb
     await Promise.all(Array.from({ length: 8 }, (_, i) => store.serial(async () => { const db = store.read(); db.people.push({ id: `new${i}`, name: `Test ${i}` }); await store.save(db) })))
     const before = store.read(); assert.equal(before.people.length, 10)
     const invalid = structuredClone(before); invalid.people.pop(); invalid.notifications = [{ id: 'same' }, { id: 'same' }]
-    await assert.rejects(store.save(invalid))
-    assert.deepEqual(store.read(), before)
+    const revision = store.revision(); await assert.rejects(store.save(invalid)); assert.equal(store.revision(), revision)
+    assert.deepEqual(store.read(), before); await store.save(before); assert.notEqual(store.revision(), revision)
     await store.close(); store = await openStore(env)
     assert.equal(store.read().people.length, 10); assert.equal(store.read().people[0].passcode, '3404')
     assert.equal(store.read().requests[0].need, 'Wudhu'); await store.health()

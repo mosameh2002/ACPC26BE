@@ -75,7 +75,7 @@ export async function ensurePushKeys(store) {
   })
 }
 
-export function createDeliveryWorker(store, { send = (subscription, payload, options) => webpush.sendNotification(subscription, payload, options), subject = process.env.VAPID_SUBJECT || 'https://github.com/mosameh2002/ACPC26BE' } = {}) {
+export function createDeliveryWorker(store, { send = (subscription, payload, options) => webpush.sendNotification(subscription, payload, options), subject = process.env.VAPID_SUBJECT || 'https://github.com/mosameh2002/ACPC26BE', batchSize = 25 } = {}) {
   let running = false, stopped = false
   const tick = async () => {
     if (running || stopped) return
@@ -84,29 +84,40 @@ export function createDeliveryWorker(store, { send = (subscription, payload, opt
       for (let count = 0; count < 10 && !stopped; count += 1) {
         const selected = await store.serial(async () => {
           const db = store.read()
-          const job = db.outbox?.find((j) => j.nextAttempt <= Date.now())
-          if (!job) return null
-          const item = db.notifications?.find((n) => n.id === job.notificationId && n.personId === job.personId)
-          const subscription = db.subscriptions?.find((s) => s.id === job.subscriptionId && s.personId === job.personId)
-          if (!item || !subscription || !db.people.some((p) => p.id === job.personId) || !db.pushKeys || Date.now() - Date.parse(item.createdAt) > 3600000) {
-            db.outbox = db.outbox.filter((j) => j.id !== job.id); await store.save(db); return { skipped: true }
+          const now = Date.now()
+          const busy = new Set(), obsolete = new Set(), batch = []
+          for (const job of db.outbox || []) {
+            // One job per device in a batch keeps each device's notifications in order.
+            if (batch.length >= batchSize) break
+            if (job.nextAttempt > now || busy.has(job.subscriptionId)) continue
+            const item = db.notifications?.find((n) => n.id === job.notificationId && n.personId === job.personId)
+            const subscription = db.subscriptions?.find((s) => s.id === job.subscriptionId && s.personId === job.personId)
+            if (!item || !subscription || !db.people.some((p) => p.id === job.personId) || !db.pushKeys || now - Date.parse(item.createdAt) > 3600000) { obsolete.add(job.id); continue }
+            busy.add(job.subscriptionId)
+            job.attempts += 1; job.nextAttempt = now + Math.min(300000, 5000 * 2 ** job.attempts)
+            batch.push({ job, item, subscription })
           }
-          job.attempts += 1; job.nextAttempt = Date.now() + Math.min(300000, 5000 * 2 ** job.attempts)
+          if (!batch.length && !obsolete.size) return null
+          db.outbox = db.outbox.filter((job) => !obsolete.has(job.id))
           await store.save(db)
-          return { job, item, subscription, keys: db.pushKeys }
+          return { batch, keys: db.pushKeys }
         })
         if (!selected) break
-        if (selected.skipped) continue
-        let error
-        try {
-          const { item, subscription, keys } = selected
-          await send(subscription.subscription, JSON.stringify({ id: item.id, title: item.title, body: item.body, kind: item.kind, createdAt: item.createdAt, url: '/#notifications', tag: `acpc-${item.id}` }), { vapidDetails: { subject, publicKey: keys.publicKey, privateKey: keys.privateKey }, TTL: 300, urgency: item.kind === 'emergency' ? 'high' : 'normal', timeout: 5000 })
-        } catch (caught) { error = caught }
+        const { batch, keys } = selected
+        if (!batch.length) continue
+        const results = await Promise.all(batch.map(async ({ job, item, subscription }) => {
+          let error
+          try {
+            await send(subscription.subscription, JSON.stringify({ id: item.id, title: item.title, body: item.body, kind: item.kind, createdAt: item.createdAt, url: '/#notifications', tag: `acpc-${item.id}` }), { vapidDetails: { subject, publicKey: keys.publicKey, privateKey: keys.privateKey }, TTL: 300, urgency: item.kind === 'emergency' ? 'high' : 'normal', timeout: 5000 })
+          } catch (caught) { error = caught }
+          return { job, subscription, error }
+        }))
         await store.serial(async () => {
           const db = store.read()
-          const expired = error && [404, 410].includes(error.statusCode)
-          if (expired) db.subscriptions = (db.subscriptions || []).filter((s) => s.id !== selected.subscription.id)
-          db.outbox = (db.outbox || []).filter((job) => expired ? job.subscriptionId !== selected.subscription.id : job.id !== selected.job.id || (error && selected.job.attempts < 5))
+          const expired = new Set(results.filter(({ error }) => error && [404, 410].includes(error.statusCode)).map(({ subscription }) => subscription.id))
+          const finished = new Set(results.filter(({ job, error }) => !error || job.attempts >= 5).map(({ job }) => job.id))
+          if (expired.size) db.subscriptions = (db.subscriptions || []).filter((s) => !expired.has(s.id))
+          db.outbox = (db.outbox || []).filter((job) => !expired.has(job.subscriptionId) && !finished.has(job.id))
           await store.save(db)
         })
       }

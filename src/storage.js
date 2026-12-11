@@ -39,6 +39,7 @@ export async function openStore(env = process.env) {
   const connection = env.DATABASE_URL ? { connectionString: env.DATABASE_URL } : { host: env.PGHOST, port: Number(env.PGPORT || 5432), database: env.PGDATABASE, user: env.PGUSER, password: env.PGPASSWORD }
   const client = new pg.Client({ ...connection, connectionTimeoutMillis: 10000, statement_timeout: 15000 })
   let disconnected = false
+  let revision = 0
   client.on('error', () => { disconnected = true })
   await client.connect()
   try {
@@ -57,6 +58,8 @@ export async function openStore(env = process.env) {
     }
     return {
       kind: 'postgres', serial,
+      // Changes after each save, so readers can reuse one snapshot until then.
+      revision() { if (disconnected) throw new Error('Database connection is unavailable'); return revision },
       read() { if (disconnected) throw new Error('Database connection is unavailable'); return structuredClone(current) },
       async save(state) {
         validateState(state)
@@ -80,6 +83,7 @@ export async function openStore(env = process.env) {
           await client.query('INSERT INTO mc_metadata (id, data) VALUES (1, $1::jsonb) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data', [JSON.stringify(metadata)])
           await client.query('COMMIT')
           current = structuredClone(state)
+          revision += 1
         } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error }
       },
       async health() { if (disconnected) throw new Error('Database connection is unavailable'); await client.query('SELECT 1') },

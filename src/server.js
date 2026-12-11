@@ -51,8 +51,16 @@ const readDb = () => {
   db.events ??= []
   return db
 }
+// Shared between requests: never mutate it. Writers must use readDb(), which returns a private copy.
+let snapshot
+const viewDb = () => {
+  if (!store.revision) return readDb()
+  const revision = store.revision()
+  if (snapshot?.revision !== revision) snapshot = { revision, db: readDb() }
+  return snapshot.db
+}
 const writeDb = async (db) => {
-  addNotifications(readDb(), db, mutationActor)
+  addNotifications(viewDb(), db, mutationActor)
   await store.save(db)
 }
 const addEvent = (item, type, by, at = stamp()) => {
@@ -128,7 +136,7 @@ app.use('/api', (_request, response, next) => {
 })
 app.get('/api/health', async (_request, response) => {
   await store.health()
-  readDb()
+  viewDb()
   response.json({ status: 'ok', service: 'acpc-movement-backend', timestamp: stamp() })
 })
 app.post('/api/login', (request, response, next) => {
@@ -147,7 +155,7 @@ app.post('/api/login', (request, response, next) => {
 }, async (request, response) => {
   const body = request.body ?? {}
   if (!roles.includes(body.role) || typeof body.passcode !== 'string') fail(400, 'Role and passcode are required')
-  const person = readDb().people.find((item) => item.role === body.role && String(item.passcode) === body.passcode.trim())
+  const person = viewDb().people.find((item) => item.role === body.role && String(item.passcode) === body.passcode.trim())
   if (!person) fail(401, 'Invalid passcode')
   for (const [token, session] of sessions) if (session.expiresAt <= Date.now()) sessions.delete(token)
   const token = randomBytes(32).toString('hex')
@@ -162,7 +170,7 @@ app.use('/api', (request, _response, next) => {
     if (token) sessions.delete(token)
     fail(401, 'Please sign in again')
   }
-  const db = readDb()
+  const db = viewDb()
   const person = db.people.find((item) => item.id === session.personId)
   if (!person) { sessions.delete(token); fail(401, 'Please sign in again') }
   request.db = db
