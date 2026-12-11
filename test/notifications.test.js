@@ -26,8 +26,9 @@ test('notifications follow the request recipient, suppress the actor, and do not
 test('emergency copy matches each role and deleted recipients lose notifications and queued delivery', () => {
   const previous = seed(), next = structuredClone(previous); next.emergency = true; addNotifications(previous, next, 'admin')
   assert.equal(next.notifications.length, 4)
-  assert.match(next.notifications.find((n) => n.personId === 'mc').body, /Pick up and Done/)
-  assert.match(next.notifications.find((n) => n.personId === 'usher').body, /participant details/)
+  assert.match(next.notifications.find((n) => n.personId === 'mc').body, /pick up all old requests first.*contest floor calm/)
+  assert.match(next.notifications.find((n) => n.personId === 'usher').body, /double-check details/)
+  assert.match(next.notifications.find((n) => n.personId === 'admin' || n.personId === 'other').title, /Emergency alert: priority mode/)
   const removed = structuredClone(next); removed.people = removed.people.filter((p) => p.id !== 'mc')
   removed.subscriptions = [{ id: 's', personId: 'mc' }]; removed.outbox = [{ id: 'j', personId: 'mc', subscriptionId: 's' }]
   addNotifications(next, removed, 'admin')

@@ -40,9 +40,15 @@ export function addNotifications(previous, next, actorId) {
     }
   }
   if (Boolean(previous.emergency) !== Boolean(next.emergency)) {
-    for (const p of next.people) add([p.id], next.emergency ? 'emergency' : 'emergency_cleared', next.emergency ? 'Emergency alert is active' : 'Emergency alert has ended', next.emergency
-      ? p.role === 'volunteer' ? 'Be ready and stay fully focused. Check in with your coordinator and keep Pick up and Done up to date.' : p.role === 'usher' ? 'Stay alert and follow your coordinator’s instructions. Check participant details carefully before sending requests.' : 'An emergency alert is active. Monitor requests and coordinate with your team.'
-      : 'The emergency alert has been cleared. Continue your assigned duties and follow your coordinator’s guidance.')
+    // Keep in step with the emergency banner in the frontend (src/app.ts).
+    const emergencyBody = {
+      volunteer: 'Please pick up all old requests first, as a priority, and stay organized to keep the contest floor calm. Thank you for staying focused, you’re doing a great job! 💪',
+      usher: 'MC volunteers are picking up all old requests first. Please stay organized, double-check details before sending a request, and help keep the contest floor calm. Thank you, you’re doing a great job! 💪',
+      admin: 'MC volunteers have been asked to pick up all old requests first. Watch the oldest requests and help everyone stay organized to keep the contest floor calm. Thank you for leading the team! 💪',
+    }
+    for (const p of next.people) add([p.id], next.emergency ? 'emergency' : 'emergency_cleared', next.emergency ? '🚨 Emergency alert: priority mode' : '✅ Emergency alert has ended', next.emergency
+      ? emergencyBody[p.role] || emergencyBody.admin
+      : 'Thank you for staying organized and keeping the contest floor calm. Please continue your duties as normal. Great work, team! 👏')
   }
   const counts = new Map()
   next.notifications = next.notifications.filter((n) => people.has(n.personId)).reverse().filter((n) => { const count = (counts.get(n.personId) || 0) + 1; counts.set(n.personId, count); return count <= 200 }).reverse()
