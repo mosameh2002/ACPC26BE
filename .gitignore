@@ -12,3 +12,4 @@ backups/
 *.bak
 *.backup
 *.log
+.vercel/

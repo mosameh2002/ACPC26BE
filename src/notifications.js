@@ -75,7 +75,7 @@ export async function ensurePushKeys(store) {
   })
 }
 
-export function createDeliveryWorker(store, { send = (subscription, payload, options) => webpush.sendNotification(subscription, payload, options), subject = process.env.VAPID_SUBJECT || 'https://github.com/mosameh2002/ACPC26BE', batchSize = 25 } = {}) {
+export function createDeliveryWorker(store, { send = (subscription, payload, options) => webpush.sendNotification(subscription, payload, options), subject = process.env.VAPID_SUBJECT || 'https://github.com/mosameh2002/ACPC26BE', batchSize = 25, poll = true } = {}) {
   let running = false, stopped = false
   const tick = async () => {
     if (running || stopped) return
@@ -124,7 +124,7 @@ export function createDeliveryWorker(store, { send = (subscription, payload, opt
     } catch { /* A later tick retries after a temporary database or delivery failure. */ }
     finally { running = false }
   }
-  const interval = setInterval(() => { void tick() }, 5000)
-  interval.unref()
+  const interval = poll ? setInterval(() => { void tick() }, 5000) : undefined
+  interval?.unref()
   return { tick, stop() { stopped = true; clearInterval(interval) } }
 }

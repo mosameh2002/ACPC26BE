@@ -6,6 +6,8 @@ import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { projectDirectory } from './config.js'
 import { createLoginThrottle } from './login-throttle.js'
 import { openStore } from './storage.js'
+import { openSharedStore } from './shared-store.js'
+import { createMemorySessions } from './sessions.js'
 import { createInitialState } from './bootstrap.js'
 import { addNotifications, validateSubscription, ensurePushKeys, createDeliveryWorker } from './notifications.js'
 
@@ -13,15 +15,25 @@ const app = express()
 const port = Number(process.env.PORT ?? 3001)
 if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('PORT must be an integer between 0 and 65535')
 const host = process.env.HOST || '0.0.0.0'
-const trustProxy = process.env.TRUST_PROXY ?? '0'
+// Vercel runs several short-lived instances, so nothing may live only in this process.
+const vercel = process.env.VERCEL === '1'
+const shared = vercel || process.env.SHARED_STORE === '1'
+const { waitUntil, attachDatabasePool } = vercel ? await import('@vercel/functions') : {}
+const inBackground = (promise) => { const safe = promise.catch(() => {}); waitUntil?.(safe) }
+// Vercel overwrites X-Forwarded-For with the visitor's address.
+const trustProxy = process.env.TRUST_PROXY ?? (vercel ? '1' : '0')
 if (!['0', '1'].includes(trustProxy)) throw new Error('TRUST_PROXY must be 0 (direct access) or 1 (one trusted reverse proxy)')
-const store = await openStore()
-try { if (!store.read()) await store.save(createInitialState()) }
+const store = shared ? await openSharedStore(process.env, { attach: attachDatabasePool }) : await openStore()
+try { if (!store.read()) await store.serial(async () => { if (!store.read()) await store.save(createInitialState()) }) }
 catch (error) { await store.close(); throw error }
 let mutationActor
-const delivery = createDeliveryWorker(store)
-const loginThrottle = process.env.NODE_ENV === 'production' ? createLoginThrottle() : undefined
-const sessions = new Map()
+const delivery = createDeliveryWorker(store, { poll: !shared })
+// Without a background timer, requests trigger delivery and later retries.
+const deliverDue = () => {
+  if (shared && viewDb().outbox?.some((job) => job.nextAttempt <= Date.now())) return delivery.tick()
+}
+const loginThrottle = vercel || process.env.NODE_ENV === 'production' ? store.loginThrottle || createLoginThrottle() : undefined
+const sessions = store.sessions || createMemorySessions()
 const sessionDuration = 12 * 60 * 60 * 1000
 const roles = ['admin', 'usher', 'volunteer']
 const genders = ['Male', 'Female']
@@ -104,7 +116,7 @@ const removePeople = async (db, personIds, actor, bulk = false) => {
   for (const id of personIds) db.events.push({ type: 'person_deleted', at, personId: id, by: actor.name })
   if (bulk) db.events.push({ type: 'people_bulk_deleted', at, count: personIds.length, personIds, by: actor.name })
   await writeDb(db)
-  for (const [token, session] of sessions) if (selected.has(session.personId)) sessions.delete(token)
+  await sessions.deletePeople(personIds)
 }
 const generatePasscode = (db) => {
   const used = new Set(db.people.map((person) => String(person.passcode)))
@@ -128,7 +140,8 @@ const validatePerson = (body, db, defaultRole) => {
 app.disable('x-powered-by')
 // Forwarding is opt-in and safe only when direct access bypassing the proxy is blocked.
 app.set('trust proxy', trustProxy === '1' ? 1 : false)
-app.use(cors())
+// Let browsers on another origin remember the permission check instead of repeating it.
+app.use(cors({ maxAge: 7200 }))
 app.use(express.json({ limit: '100kb' }))
 app.use('/api', (_request, response, next) => {
   response.setHeader('Cache-Control', 'no-store')
@@ -139,40 +152,41 @@ app.get('/api/health', async (_request, response) => {
   viewDb()
   response.json({ status: 'ok', service: 'acpc-movement-backend', timestamp: stamp() })
 })
-app.post('/api/login', (request, response, next) => {
+app.post('/api/login', async (request, response, next) => {
   if (loginThrottle) {
     const ip = request.ip || request.socket.remoteAddress || 'unknown'
-    const retryAfter = loginThrottle.retryAfter(ip)
+    const retryAfter = await loginThrottle.retryAfter(ip)
     if (retryAfter) {
       response.setHeader('Retry-After', String(retryAfter))
       return response.status(429).json({ error: 'Too many failed sign-in attempts. Please wait and try again.' })
     }
-    response.once('finish', () => {
-      if (response.statusCode === 400 || response.statusCode === 401) loginThrottle.recordFailure(ip)
-    })
+    request.recordLoginFailure = () => loginThrottle.recordFailure(ip)
   }
   next()
 }, async (request, response) => {
   const body = request.body ?? {}
-  if (!roles.includes(body.role) || typeof body.passcode !== 'string') fail(400, 'Role and passcode are required')
+  if (!roles.includes(body.role) || typeof body.passcode !== 'string') {
+    await request.recordLoginFailure?.()
+    fail(400, 'Role and passcode are required')
+  }
+  await store.refresh?.()
   const person = viewDb().people.find((item) => item.role === body.role && String(item.passcode) === body.passcode.trim())
-  if (!person) fail(401, 'Invalid passcode')
-  for (const [token, session] of sessions) if (session.expiresAt <= Date.now()) sessions.delete(token)
+  if (!person) {
+    await request.recordLoginFailure?.()
+    fail(401, 'Invalid passcode')
+  }
   const token = randomBytes(32).toString('hex')
-  sessions.set(token, { personId: person.id, expiresAt: Date.now() + sessionDuration })
+  await sessions.create(token, { personId: person.id, expiresAt: Date.now() + sessionDuration })
   response.json({ person: personView(person), token })
 })
 
-app.use('/api', (request, _response, next) => {
+app.use('/api', async (request, _response, next) => {
   const token = request.get('Authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1]
-  const session = sessions.get(token)
-  if (!session || session.expiresAt <= Date.now()) {
-    if (token) sessions.delete(token)
-    fail(401, 'Please sign in again')
-  }
+  const session = token && await sessions.get(token)
+  if (!session) fail(401, 'Please sign in again')
   const db = viewDb()
   const person = db.people.find((item) => item.id === session.personId)
-  if (!person) { sessions.delete(token); fail(401, 'Please sign in again') }
+  if (!person) { await sessions.delete(token); fail(401, 'Please sign in again') }
   request.db = db
   request.person = person
   request.token = token
@@ -185,13 +199,15 @@ const allow = (...allowedRoles) => (request, _response, next) => {
 function writeRoute(method, url, ...handlers) {
   const handler = handlers.pop()
   app[method](url, ...handlers, (request, response, next) => {
-    store.serial(async () => {
+    const work = store.serial(async () => {
       request.db = readDb()
       request.person = request.db.people.find((p) => p.id === request.person.id)
       if (!request.person) fail(401, 'Please sign in again')
       mutationActor = request.person.id
       try { await handler(request, response) } finally { mutationActor = undefined }
-    }).catch(next)
+    }).then(deliverDue).catch(next)
+    // Keep the instance alive until the database lock is released, even after responding.
+    inBackground(work)
   })
 }
 writeRoute('post', '/api/logout', async (request, response) => {
@@ -203,10 +219,11 @@ writeRoute('post', '/api/logout', async (request, response) => {
     db.outbox = (db.outbox || []).filter((j) => ids.has(j.subscriptionId))
     await store.save(db)
   }
-  sessions.delete(request.token)
+  await sessions.delete(request.token)
   response.json({ ok: true })
 })
 app.get('/api/state', async (request, response) => {
+  inBackground(Promise.resolve(deliverDue()))
   const { db, person } = request
   const requests = db.requests.filter((item) => person.role === 'admin'
     || (person.role === 'volunteer' && item.volunteerId === person.id)
@@ -405,29 +422,33 @@ app.use((error, _request, response, _next) => {
 
 // Fail at startup if the configured data file cannot be read.
 readDb()
-const server = app.listen(port, host, () => {
-  console.log(`Backend listening on http://localhost:${server.address().port}`)
-})
-let shuttingDown = false
-const shutdown = (exitCode = 0) => {
-  if (shuttingDown) return
-  shuttingDown = true
-  delivery.stop()
-  const deadline = setTimeout(() => { server.closeAllConnections(); process.exit(1) }, 10_000)
-  deadline.unref()
-  server.close(async (error) => {
-    await store.close().catch(() => {})
-    clearTimeout(deadline)
-    sessions.clear()
-    process.exit(error ? 1 : exitCode)
+if (!vercel) listen()
+export default app
+
+function listen() {
+  const server = app.listen(port, host, () => {
+    console.log(`Backend listening on http://localhost:${server.address().port}`)
   })
-}
-process.on('SIGTERM', () => shutdown())
-process.on('SIGINT', () => shutdown())
-if (store.kind === 'postgres') {
-  const monitor = setInterval(() => {
+  let shuttingDown = false
+  const shutdown = (exitCode = 0) => {
     if (shuttingDown) return
-    void store.health().catch(() => { console.error('PostgreSQL connection unavailable; shutting down so the service can restart.'); shutdown(1) })
-  }, 10000)
-  monitor.unref()
+    shuttingDown = true
+    delivery.stop()
+    const deadline = setTimeout(() => { server.closeAllConnections(); process.exit(1) }, 10_000)
+    deadline.unref()
+    server.close(async (error) => {
+      await store.close().catch(() => {})
+      clearTimeout(deadline)
+      process.exit(error ? 1 : exitCode)
+    })
+  }
+  process.on('SIGTERM', () => shutdown())
+  process.on('SIGINT', () => shutdown())
+  if (store.kind === 'postgres') {
+    const monitor = setInterval(() => {
+      if (shuttingDown) return
+      void store.health().catch(() => { console.error('PostgreSQL connection unavailable; shutting down so the service can restart.'); shutdown(1) })
+    }, 10000)
+    monitor.unref()
+  }
 }

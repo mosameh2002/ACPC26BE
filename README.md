@@ -23,6 +23,22 @@ sh deploy/install.sh mc.example.com
 
 كود أول Admin: `grep INITIAL_ADMIN_PASSCODE .env`. للتحديث: `sh deploy/backup.sh && git pull --ff-only && sh deploy/install.sh`. البيانات والأكواد الموجودة لا تتغير.
 
+## النشر على Vercel
+
+بديل للسيرفر: الباك والفرونت مشروعان منفصلان على Vercel، والداتا في PostgreSQL خارجية مثل Neon. على Vercel تُحفظ الجلسات ومحاولات الدخول في قاعدة البيانات، وتعمل عدة نسخ من التطبيق معًا بأمان. وضع Docker لا يتغير.
+
+1. استورد هذا الريبو كمشروع جديد في Vercel. ملف `vercel.json` يحدد Express ومنطقة Frankfurt.
+2. أضف متغيرات البيئة `INITIAL_ADMIN_NAME` و`INITIAL_ADMIN_PASSCODE` (كود جديد من 4 أرقام، لم يُنشر من قبل).
+3. من Storage أنشئ قاعدة Neon في Frankfurt واربطها بالمشروع، وتأكد من وجود `DATABASE_URL`، ثم أعد النشر. الجداول وأول Admin يُنشآن تلقائيًا.
+4. افتح `https://YOUR-BACKEND.vercel.app/api/health` وتأكد أن الحالة `ok`.
+5. استورد ريبو [acpc2026](https://github.com/mosameh2002/acpc2026) كمشروع ثانٍ، وأضف `VITE_API_URL=https://YOUR-BACKEND.vercel.app` و`VITE_SYNC_SECONDS=10` قبل النشر. لينك هذا المشروع هو الذي يستخدمه الفريق.
+
+استخدم لينك Production للباك، وليس لينك deployment مؤقتًا قد يطلب تسجيل دخول Vercel. اربط قاعدة البيانات ببيئة Production فقط حتى لا تعدّل نسخ Preview الداتا الحقيقية.
+
+**الحدود:** خطة Hobby تشمل [مليون طلب شهريًا](https://vercel.com/docs/plans/hobby)، وعند تجاوزها قد يتوقف المشروع حتى 30 يومًا. مع 150 شاشة مفتوحة يكفي ذلك حوالي 18 ساعة بتحديث كل 10 ثوانٍ، وأقل من 4 ساعات بتحديث كل ثانيتين. الأحداث الأطول تحتاج خطة مدفوعة أو سيرفر Docker. إعادة محاولة إشعار Push فشل إرساله تحدث مع الطلب التالي من أي شاشة مفتوحة.
+
+سكريبتات `deploy/` للنسخ الاحتياطي خاصة بـDocker؛ على Neon استخدم `pg_dump` مع رابط الاتصال المباشر.
+
 ## النشر اليدوي خطوة بخطوة
 
 المطلوب: Docker Engine مع Compose **2.17 أو أحدث**، إنترنت لبناء الصور وإرسال Push، ودومين يشير للسيرفر. افتح 80 و443 للدومين. لا تفتح منفذ PostgreSQL للإنترنت.

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import pg from 'pg'
 import { resolveDataFile } from './config.js'
 
-const collections = {
+export const collections = {
   people: 'mc_people', requests: 'mc_requests', notifications: 'mc_notifications',
   subscriptions: 'mc_push_subscriptions', outbox: 'mc_push_outbox',
 }
