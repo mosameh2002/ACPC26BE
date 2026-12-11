@@ -1,32 +1,119 @@
-# Movement Control data
+# ACPC Movement Control — backend & deployment
 
-The local system stores people, requests, emergency status, and audit events in a JSON database on this computer. Admin's **Team management** view manages the saved people; adding a member generates a unique four-digit passcode. Single and bulk deletion remove access and release active assignments for automatic reassignment. Completed request history remains saved.
+النظام له **ريبوين فقط للتطوير والنشر**:
 
-## Start locally
+- [acpc2026](https://github.com/mosameh2002/acpc2026): الواجهة، الانترو، صفحات الأدوار والإشعارات.
+- [ACPC26BE](https://github.com/mosameh2002/ACPC26BE): الـAPI وقاعدة البيانات وملفات Docker وHTTPS والنسخ الاحتياطي.
 
-Run `npm run preview` in this directory and `npm run dev` in `../acpc-movement-frontend`. Open `http://localhost:5173`. The preview API listens on port 3002, and its data is saved in `preview-data.json` across restarts. The first run seeds temporary accounts: Admin `3404`, MC Volunteer `2613`, and Usher `2984`. Existing files are never reseeded.
+**PostgreSQL خدمة على السيرفر، وليست ريبو ثالثًا.** المستخدمون والأكواد والطلبات والتنبيهات واشتراكات الأجهزة محفوظة في Docker volume مستقل. تحديث صورة التطبيق أو إعادة تشغيله لا يمسحهم. إدارة الأشخاص تتم من صفحة Admin نفسها.
 
-For the separate original dataset, run `npm start` here (port 3001) and `npm run dev:live` in the frontend. That mode uses `data.json`. `DATA_FILE` and `PORT` can override the backend file and port when needed.
+## نشر جديد على سيرفر Linux
 
-Stop the backend before copying its data file for a backup. Keep the file private: it contains the accounts' passcodes. Database changes use a temporary file and atomic replacement; browser state polling never reveals stored passcodes. Only newly generated codes are returned to Admin immediately after creation.
+المطلوب: Docker Engine مع Compose **2.17 أو أحدث**، إنترنت لبناء الصور وإرسال Push، ودومين يشير للسيرفر. افتح 80 و443 للدومين. لا تفتح منفذ PostgreSQL للإنترنت.
 
-## Production startup
+```sh
+git clone https://github.com/mosameh2002/ACPC26BE.git
+cd ACPC26BE
+docker run --rm -v "$PWD:/workspace" -w /workspace node:24-bookworm-slim node deploy/setup-env.mjs
+sudo chown "$(id -u):$(id -g)" .env
+chmod 600 .env
+nano .env
+```
 
-Use Node.js 24 and run `npm ci --omit=dev`, then `npm start`. The start command runs initialization before starting the API. `npm run init` performs initialization alone.
+الخطوة السابقة تولّد كلمة مرور قوية لقاعدة البيانات، وكلمة منفصلة لإدارتها، وكود Admin عشوائيًا من 4 أرقام. لا تعيد كتابة ملف `.env` بعد بدء التشغيل. عدّل `DOMAIN` إلى الدومين الحقيقي، و`INITIAL_ADMIN_NAME` للاسم المطلوب. كود الدخول موجود في `INITIAL_ADMIN_PASSCODE` داخل الملف الخاص. لا ترفعه إلى GitHub.
 
-| Variable | Production value or purpose |
-| --- | --- |
-| `NODE_ENV` | `production` |
-| `DATA_FILE` | Required explicit path, such as `/app/data/database.json`, inside a persistent writable volume |
-| `INITIAL_ADMIN_NAME` | Registered admin name, required only when the data file does not exist |
-| `INITIAL_ADMIN_PASSCODE` | Exactly four digits, required only when the data file does not exist; leading zeroes are retained |
-| `FRONTEND_DIR` | Directory containing the built frontend, such as `/app/frontend`; defaults to the sibling frontend's `dist` directory |
-| `PORT` | API port; defaults to `3001` |
-| `HOST` | Listening interface; defaults to `0.0.0.0` |
-| `TRUST_PROXY` | `0` by default. Set `1` only behind exactly one trusted reverse proxy when direct client access to the API is blocked |
+```sh
+docker compose -f compose.yaml -f compose.https.yaml up -d --build --wait
+curl --fail https://YOUR_DOMAIN/api/health
+```
 
-A fresh database contains only the configured admin, with no preview accounts or sample requests. Initialization exclusively creates a missing file and never overwrites an existing one. Changing or removing the initial admin environment variables after initialization does not change the saved account or passcode. Invalid initial configuration or an unreadable existing database stops startup with an error. Keep secrets in the deployment's private environment file, never in Git.
+يسحب Docker نسخة محددة من ريبو الواجهة ويبنيها تلقائيًا. لا تحتاج ريبو تجميع أو submodules. Caddy يجهّز شهادة HTTPS تلقائيًا عند ضبط الدومين والمنافذ. تسجيل الدخول والإدارة تحت نفس الدومين.
 
-Run one backend process against each data file. Data persists in the file; login sessions and sign-in failure counters are process-local, so restarting signs users out. Back up the persistent volume with the backend stopped, and restore the complete database file before restarting. `data.json`, `preview-data.json`, the `data/` and `backups/` folders, environment files, and installed dependencies are excluded from new commits.
+للاختبار المحلي على السيرفر أو مع reverse proxy موجود:
 
-In production, ten failed sign-in attempts from the same IP block further sign-in attempts for fifteen minutes, with a `Retry-After` response header. Successful logins do not erase previous failures. The counter has a fixed memory bound. Forwarded IP headers are ignored by default; the deployment's Caddy overlay enables exactly one trusted proxy hop so separate clients do not all share the proxy's counter. Users sharing a public IP still share its limit. Do not enable proxy trust on a directly exposed API. The API closes on `SIGTERM`/`SIGINT`, allowing up to ten seconds for active connections to finish.
+```sh
+docker compose up -d --build --wait
+curl --fail http://127.0.0.1:8080/api/health
+```
+
+المنفذ 8080 مربوط بـlocalhost افتراضيًا. مع reverse proxy واحد موثوق اضبط `TRUST_PROXY=1` وامنع الوصول المباشر إلى التطبيق من الإنترنت. HTTPS مطلوب لإشعارات الأجهزة؛ لا تستخدم خادم Vite للإنتاج.
+
+## نقل الداتا الحالية قبل أول تشغيل للتطبيق
+
+انسخ ملف `data.json` الخاص من الجهاز القديم إلى السيرفر بطريقة خاصة، وضعه داخل `backups/legacy-data.json`. احتفظ بنسخة أصلية. **قبل تشغيل app لأول مرة**:
+
+```sh
+docker compose build app
+docker compose up -d db --wait
+docker compose run --rm --no-deps -v "$PWD/backups/legacy-data.json:/import/data.json:ro" app node src/import-data.js /import/data.json
+docker compose -f compose.yaml -f compose.https.yaml up -d --wait
+```
+
+الاستيراد يحافظ على IDs والأكواد والطلبات الموجودة، ويرفض الكتابة فوق قاعدة مهيأة أو أثناء تشغيل نسخة أخرى من التطبيق. لو بدأت قاعدة جديدة بالفعل، احتفظ بنسخة منها واستخدم قاعدة مستقلة فارغة للاستيراد؛ لا تحذف الـvolume لمحاولة إعادة الاستيراد. نقل الملف من JSON اختياري: النشر الجديد يبدأ بحساب Admin واحد بدون مستخدمين تجريبيين.
+
+يوجد تاريخ قديم في Git احتوى بيانات وأكواد تجريبية. لا تعِد استخدام أي كود سبق نشره كبيانات إنتاج. تغيير `INITIAL_ADMIN_PASSCODE` في `.env` بعد التهيئة لا يغيّر كود حساب موجود، لأن التهيئة لا تستبدل المستخدمين.
+
+## النسخ الاحتياطي والاسترجاع
+
+```sh
+sh deploy/backup.sh
+```
+
+يحفظ نسخة PostgreSQL متسقة بصلاحيات خاصة داخل `backups/` أثناء تشغيل النظام. تشمل المستخدمين والطلبات والتنبيهات ومفاتيح Push. احتفظ بنسخة مشفرة خارج السيرفر، وبملف `.env` في مكان خاص. الـvolume يحمي من تحديث الكود، لكنه ليس بديلًا للـbackup عند تعطل القرص.
+
+يمكن لصاحب السيرفر تفعيل النسخ اليومي في cron بعد تعديل المسار:
+
+```cron
+@daily cd /srv/ACPC26BE && sh deploy/backup.sh >> /srv/ACPC26BE/backups/backup.log 2>&1
+```
+
+استرجاع نسخة **يستبدل البيانات الحالية**؛ خذ backup جديدًا أولًا. الأمر التالي يفحص الملف، يوقف التطبيق، ويسترجع داخل transaction واحدة، ثم يعيد تشغيله:
+
+```sh
+CONFIRM_RESTORE=acpc sh deploy/restore.sh /absolute/path/to/acpc-backup.dump
+```
+
+لو فشل الاسترجاع، تبقى البيانات السابقة كما هي وتظل app متوقفة للمراجعة. المستخدمون يسجلون الدخول مجددًا بعد إعادة تشغيل التطبيق. لا تنفذ `docker compose down -v` على سيرفر الإنتاج؛ `-v` يحذف البيانات.
+
+## التحديث والتشخيص
+
+```sh
+sh deploy/backup.sh
+git pull --ff-only
+docker compose -f compose.yaml -f compose.https.yaml up -d --build --wait
+docker compose ps
+docker compose logs --tail=100 app
+```
+
+النسخة المحددة للواجهة موجودة في `compose.yaml` و`deploy/frontend.ref`؛ حدّثهما بنفس commit بعد نجاح الاختبارات. لا تغيّر كلمات مرور PostgreSQL في `.env` وحده بعد تهيئته: تغيير كلمة قاعدة موجودة يحتاج ALTER ROLE من مسؤول السيرفر.
+
+التطبيق يستخدم اتصال PostgreSQL واحدًا وكتابات متسلسلة داخل transactions، مع تحديث الصفوف المتغيرة فقط. شغّل **نسخة app واحدة لكل قاعدة**؛ advisory lock يمنع تشغيل نسختين قد تفقدان تعديلات بعضهما. عند فقد الاتصال الدائم يعاد تشغيل app لاستعادة الحالة من القاعدة. لا تعدّل الجداول مباشرة أثناء تشغيله؛ استخدم Admin portal لإضافة وحذف الأفراد وتغيير التكليفات.
+
+## الإشعارات
+
+- Notifications داخل الموقع: قائمة شخصية وعدّاد غير المقروء وإمكانية Mark as read.
+- MC Volunteer: التكليف والتغيير والإلغاء والطوارئ. Usher: تقدم طلباته وتعيين المتطوع والطوارئ. Admin: الطلبات الجديدة والتقدم والطوارئ من مسؤول آخر.
+- Push يحتاج اختيار المستخدم **Enable notifications** والسماح في المتصفح. مفاتيح VAPID تتولّد مرة واحدة وتُحفظ في PostgreSQL؛ لا تحتاج Firebase project أو خدمة مدفوعة.
+- iPhone/iPad: iOS/iPadOS 16.4+، افتح من Safari ثم Share → Add to Home Screen، وافتح الأيقونة وفعّل الإشعارات. راجع [متطلبات WebKit](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/).
+- Android والكمبيوتر: متصفح يدعم Web Push مع HTTPS. إعدادات النظام، وضع عدم الإزعاج وإيقاف المتصفح بالقوة قد تؤخر أو تمنع العرض.
+- تسجيل الخروج يزيل ارتباط الجهاز بالحساب. إغلاق الموقع وحده يترك الاشتراك نشطًا. فتح الإشعار يعرض Notifications؛ إذا انتهت جلسة الدخول يلزم الدخول مجددًا.
+- صندوق إرسال دائم يعيد محاولات الفشل المؤقت ويزيل الاشتراكات المنتهية. يحتفظ النظام بآخر 200 تنبيه لكل شخص ويعرض أحدث 50. التنبيهات القديمة التي تجاوزت ساعة لا تُرسل كـPush متأخر.
+
+اختبارات المتصفح تحاكي السماح والمنع ودعم iPhone، واختبارات الإرسال تستخدم مزودًا وهميًا. اختبر وصول إشعار فعلي على iPhone وAndroid بعد النشر على الدومين؛ الاختبارات الآلية ليست إثباتًا لوصوله لجهاز فعلي.
+
+## تطوير محلي بدون Docker
+
+Node.js 24. ضع الريبوين في مجلدين متجاورين باسم `acpc-movement-backend` و`acpc-movement-frontend`.
+
+```sh
+npm ci
+npm run preview
+```
+
+Preview على 3002 بملف `preview-data.json` محلي مستقل: Admin `3404`، MC `2613`، Usher `2984`. هذه أكواد للمعاينة فقط. ابنِ الواجهة أو شغّل Vite من مجلدها. `npm start` يستخدم PostgreSQL عند وجود `DATABASE_URL` أو `PGHOST` مع `PGDATABASE/PGUSER/PGPASSWORD`، وإلا يستخدم JSON عبر `DATA_FILE`. في الإنتاج يلزم مسار DATA_FILE صريح عند اختيار JSON، مع بيانات Admin عند إنشاء ملف جديد فقط.
+
+```sh
+npm test
+```
+
+اختبارات JSON تستخدم ملفات مؤقتة منفصلة. اختبار PostgreSQL يتطلب `TEST_DATABASE_URL` لحساب اختبار يستطيع إنشاء وحذف قواعد اختبار؛ لا توجهه إلى حساب إنتاج. GitHub Actions يختبر PostgreSQL الحقيقي، نقل JSON، التراجع عند الفشل، الإشعارات، الواجهة، أحجام الشاشات، وبناء Docker والنسخ الاحتياطي والاسترجاع واستمرار الأكواد بعد استبدال الحاويات.

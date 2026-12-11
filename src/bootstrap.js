@@ -20,26 +20,29 @@ function validateExisting(dataFile) {
 export function initializeDatabase(env = process.env) {
   const dataFile = resolveDataFile(env)
   if (validateExisting(dataFile)) return { dataFile, created: false }
+  const db = createInitialState(env)
+  fs.mkdirSync(path.dirname(dataFile), { recursive: true })
+  try { fs.writeFileSync(dataFile, JSON.stringify(db, null, 2), { flag: 'wx', mode: 0o600 }) }
+  catch (error) {
+    if (error.code === 'EEXIST' && validateExisting(dataFile)) return { dataFile, created: false }
+    throw new Error(`Cannot create the database at ${dataFile}: ${error.code || 'write failed'}. Check the data volume permissions.`)
+  }
+  return { dataFile, created: true }
+}
+
+export function createInitialState(env = process.env) {
   const name = env.INITIAL_ADMIN_NAME?.trim()
   const passcode = env.INITIAL_ADMIN_PASSCODE
   if (!name || name.length > 100) throw new Error('INITIAL_ADMIN_NAME is required (1–100 characters) when creating a new database.')
   if (typeof passcode !== 'string' || !/^\d{4}$/.test(passcode)) {
     throw new Error('INITIAL_ADMIN_PASSCODE must contain exactly four digits when creating a new database.')
   }
-  const db = {
+  return {
     people: [{ id: randomUUID(), name, role: 'admin', gender: '', passcode, available: true }],
     requests: [],
     emergency: false,
     events: [{ type: 'database_initialized', at: new Date().toISOString(), by: 'System' }],
   }
-  fs.mkdirSync(path.dirname(dataFile), { recursive: true })
-  try { fs.writeFileSync(dataFile, JSON.stringify(db, null, 2), { flag: 'wx', mode: 0o600 }) }
-  catch (error) {
-    // Another initializer may have won the exclusive create. Never replace its data.
-    if (error.code === 'EEXIST' && validateExisting(dataFile)) return { dataFile, created: false }
-    throw new Error(`Cannot create the database at ${dataFile}: ${error.code || 'write failed'}. Check the data volume permissions.`)
-  }
-  return { dataFile, created: true }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

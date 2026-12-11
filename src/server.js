@@ -3,8 +3,11 @@ import cors from 'cors'
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomBytes, randomInt, randomUUID } from 'node:crypto'
-import { projectDirectory, resolveDataFile } from './config.js'
+import { projectDirectory } from './config.js'
 import { createLoginThrottle } from './login-throttle.js'
+import { openStore } from './storage.js'
+import { createInitialState } from './bootstrap.js'
+import { addNotifications, validateSubscription, ensurePushKeys, createDeliveryWorker } from './notifications.js'
 
 const app = express()
 const port = Number(process.env.PORT ?? 3001)
@@ -12,7 +15,11 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('PORT m
 const host = process.env.HOST || '0.0.0.0'
 const trustProxy = process.env.TRUST_PROXY ?? '0'
 if (!['0', '1'].includes(trustProxy)) throw new Error('TRUST_PROXY must be 0 (direct access) or 1 (one trusted reverse proxy)')
-const dataFile = resolveDataFile()
+const store = await openStore()
+try { if (!store.read()) await store.save(createInitialState()) }
+catch (error) { await store.close(); throw error }
+let mutationActor
+const delivery = createDeliveryWorker(store)
 const loginThrottle = process.env.NODE_ENV === 'production' ? createLoginThrottle() : undefined
 const sessions = new Map()
 const sessionDuration = 12 * 60 * 60 * 1000
@@ -30,7 +37,7 @@ const cleanText = (value, field, maxLength = 100) => {
 }
 const personView = ({ id, name, gender, role, available }) => ({ id, name, gender, role, available: Boolean(available) })
 const readDb = () => {
-  const db = JSON.parse(fs.readFileSync(dataFile, 'utf8'))
+  const db = store.read()
   if (!Array.isArray(db.people) || !Array.isArray(db.requests)) throw new Error('Invalid data file')
   // Normalize legacy requests in memory; reads never rewrite the data file.
   for (const item of db.requests) {
@@ -44,14 +51,9 @@ const readDb = () => {
   db.events ??= []
   return db
 }
-const writeDb = (db) => {
-  const temporaryFile = `${dataFile}.${process.pid}.tmp`
-  try {
-    fs.writeFileSync(temporaryFile, JSON.stringify(db, null, 2), { mode: 0o600 })
-    fs.renameSync(temporaryFile, dataFile)
-  } finally {
-    if (fs.existsSync(temporaryFile)) fs.unlinkSync(temporaryFile)
-  }
+const writeDb = async (db) => {
+  addNotifications(readDb(), db, mutationActor)
+  await store.save(db)
 }
 const addEvent = (item, type, by, at = stamp()) => {
   item.events ??= []
@@ -76,7 +78,7 @@ const clearAssignment = (item) => {
   delete item.pickedAt
   item.status = 'pending'
 }
-const removePeople = (db, personIds, actor, bulk = false) => {
+const removePeople = async (db, personIds, actor, bulk = false) => {
   const selected = new Set(personIds)
   const people = personIds.map((id) => db.people.find((person) => person.id === id))
   if (people.some((person) => !person)) fail(404, 'A selected team member no longer exists. Refresh the list and try again.')
@@ -93,7 +95,7 @@ const removePeople = (db, personIds, actor, bulk = false) => {
   const at = stamp()
   for (const id of personIds) db.events.push({ type: 'person_deleted', at, personId: id, by: actor.name })
   if (bulk) db.events.push({ type: 'people_bulk_deleted', at, count: personIds.length, personIds, by: actor.name })
-  writeDb(db)
+  await writeDb(db)
   for (const [token, session] of sessions) if (selected.has(session.personId)) sessions.delete(token)
 }
 const generatePasscode = (db) => {
@@ -124,7 +126,8 @@ app.use('/api', (_request, response, next) => {
   response.setHeader('Cache-Control', 'no-store')
   next()
 })
-app.get('/api/health', (_request, response) => {
+app.get('/api/health', async (_request, response) => {
+  await store.health()
   readDb()
   response.json({ status: 'ok', service: 'acpc-movement-backend', timestamp: stamp() })
 })
@@ -141,7 +144,7 @@ app.post('/api/login', (request, response, next) => {
     })
   }
   next()
-}, (request, response) => {
+}, async (request, response) => {
   const body = request.body ?? {}
   if (!roles.includes(body.role) || typeof body.passcode !== 'string') fail(400, 'Role and passcode are required')
   const person = readDb().people.find((item) => item.role === body.role && String(item.passcode) === body.passcode.trim())
@@ -171,28 +174,83 @@ const allow = (...allowedRoles) => (request, _response, next) => {
   if (!allowedRoles.includes(request.person.role)) fail(403, 'You do not have permission for this action')
   next()
 }
-app.post('/api/logout', (request, response) => {
+function writeRoute(method, url, ...handlers) {
+  const handler = handlers.pop()
+  app[method](url, ...handlers, (request, response, next) => {
+    store.serial(async () => {
+      request.db = readDb()
+      request.person = request.db.people.find((p) => p.id === request.person.id)
+      if (!request.person) fail(401, 'Please sign in again')
+      mutationActor = request.person.id
+      try { await handler(request, response) } finally { mutationActor = undefined }
+    }).catch(next)
+  })
+}
+writeRoute('post', '/api/logout', async (request, response) => {
+  const endpoint = request.body?.pushEndpoint
+  if (endpoint) {
+    const db = request.db
+    db.subscriptions = (db.subscriptions || []).filter((s) => !(s.personId === request.person.id && s.subscription.endpoint === endpoint))
+    const ids = new Set(db.subscriptions.map((s) => s.id))
+    db.outbox = (db.outbox || []).filter((j) => ids.has(j.subscriptionId))
+    await store.save(db)
+  }
   sessions.delete(request.token)
   response.json({ ok: true })
 })
-app.get('/api/state', (request, response) => {
+app.get('/api/state', async (request, response) => {
   const { db, person } = request
   const requests = db.requests.filter((item) => person.role === 'admin'
     || (person.role === 'volunteer' && item.volunteerId === person.id)
     || (person.role === 'usher' && (!item.createdById || item.createdById === person.id)))
   const people = person.role === 'admin' ? db.people : db.people.filter((item) => item.id === person.id || requests.some((entry) => entry.volunteerId === item.id))
-  response.json({ people: people.map(personView), requests, emergency: Boolean(db.emergency) })
+  const own = (db.notifications || []).filter((n) => n.personId === person.id)
+  const notifications = own.slice(-50).reverse().map(({ personId: _personId, ...n }) => n)
+  response.json({ people: people.map(personView), requests, emergency: Boolean(db.emergency), notifications, unreadNotificationCount: own.filter((n) => !n.readAt).length })
 })
-app.post('/api/people', allow('admin'), (request, response) => {
+app.get('/api/notifications/config', async (_request, response) => {
+  response.json({ enabled: true, publicKey: await ensurePushKeys(store) })
+})
+writeRoute('post', '/api/notifications/subscribe', async (request, response) => {
+  const subscription = validateSubscription(request.body?.subscription)
+  const db = request.db
+  db.subscriptions ||= []
+  const existing = db.subscriptions.find((s) => s.subscription.endpoint === subscription.endpoint)
+  if (existing?.personId !== request.person.id && db.subscriptions.filter((s) => s.personId === request.person.id).length >= 10) fail(409, 'Too many devices are enabled. Turn notifications off on an unused device first.')
+  db.subscriptions = db.subscriptions.filter((s) => s.subscription.endpoint !== subscription.endpoint)
+  db.subscriptions.push({ id: existing?.personId === request.person.id ? existing.id : randomUUID(), personId: request.person.id, subscription, updatedAt: stamp() })
+  if (existing && existing.personId !== request.person.id) db.outbox = (db.outbox || []).filter((j) => j.subscriptionId !== existing.id)
+  await store.save(db)
+  response.json({ subscribed: true })
+})
+writeRoute('delete', '/api/notifications/subscribe', async (request, response) => {
+  const endpoint = request.body?.endpoint
+  if (typeof endpoint !== 'string') fail(400, 'A notification endpoint is required')
+  const db = request.db
+  db.subscriptions = (db.subscriptions || []).filter((s) => !(s.personId === request.person.id && s.subscription.endpoint === endpoint))
+  const ids = new Set(db.subscriptions.map((s) => s.id))
+  db.outbox = (db.outbox || []).filter((j) => ids.has(j.subscriptionId))
+  await store.save(db)
+  response.json({ subscribed: false })
+})
+writeRoute('post', '/api/notifications/read', async (request, response) => {
+  const { ids, all } = request.body || {}
+  if (all !== true && (!Array.isArray(ids) || ids.length > 200 || ids.some((id) => typeof id !== 'string'))) fail(400, 'Choose which notifications to mark as read')
+  let updated = 0
+  for (const n of request.db.notifications || []) if (n.personId === request.person.id && !n.readAt && (all === true || ids.includes(n.id))) { n.readAt = stamp(); updated += 1 }
+  await store.save(request.db)
+  response.json({ updated })
+})
+writeRoute('post', '/api/people', allow('admin'), async (request, response) => {
   const { db } = request
   const person = validatePerson(request.body ?? {}, db)
   db.people.push(person)
   db.events.push({ type: 'person_added', at: stamp(), personId: person.id, by: request.person.name })
   assignPending(db)
-  writeDb(db)
+  await writeDb(db)
   response.status(201).json({ ...personView(person), passcode: person.passcode })
 })
-app.post('/api/people/bulk', allow('admin'), (request, response) => {
+writeRoute('post', '/api/people/bulk', allow('admin'), async (request, response) => {
   const { db } = request
   const rows = request.body?.people
   if (!Array.isArray(rows) || rows.length === 0 || rows.length > 500) fail(400, 'Provide between 1 and 500 people')
@@ -215,20 +273,20 @@ app.post('/api/people/bulk', allow('admin'), (request, response) => {
   }
   db.events.push({ type: 'people_bulk_added', at: stamp(), count: added.length, by: request.person.name })
   assignPending(db)
-  writeDb(db)
+  await writeDb(db)
   response.status(201).json({ added, rejected })
 })
-app.post('/api/people/bulk-delete', allow('admin'), (request, response) => {
+writeRoute('post', '/api/people/bulk-delete', allow('admin'), async (request, response) => {
   const personIds = request.body?.personIds
   if (!Array.isArray(personIds) || personIds.length === 0 || personIds.length > 500
     || personIds.some((id) => typeof id !== 'string' || !id.trim())
     || new Set(personIds).size !== personIds.length) {
     fail(400, 'Select between 1 and 500 different team members')
   }
-  removePeople(request.db, personIds, request.person, true)
+  await removePeople(request.db, personIds, request.person, true)
   response.json({ deleted: personIds.length, personIds })
 })
-app.patch('/api/people/:personId', (request, response) => {
+writeRoute('patch', '/api/people/:personId', async (request, response) => {
   const { db, person: actor } = request
   const person = db.people.find((item) => item.id === request.params.personId)
   if (!person) fail(404, 'Person not found')
@@ -238,14 +296,14 @@ app.patch('/api/people/:personId', (request, response) => {
   person.available = request.body.available
   db.events.push({ type: 'availability_changed', at: stamp(), personId: person.id, available: person.available, by: actor.name })
   if (person.available) assignPending(db)
-  writeDb(db)
+  await writeDb(db)
   response.json(personView(person))
 })
-app.delete('/api/people/:personId', allow('admin'), (request, response) => {
-  removePeople(request.db, [request.params.personId], request.person)
+writeRoute('delete', '/api/people/:personId', allow('admin'), async (request, response) => {
+  await removePeople(request.db, [request.params.personId], request.person)
   response.json({ ok: true })
 })
-app.post('/api/requests', allow('admin', 'usher'), (request, response) => {
+writeRoute('post', '/api/requests', allow('admin', 'usher'), async (request, response) => {
   const { db, person } = request
   const body = request.body ?? {}
   const team = cleanText(body.team, 'Team', 50)
@@ -262,10 +320,10 @@ app.post('/api/requests', allow('admin', 'usher'), (request, response) => {
   db.requests.push(item)
   autoAssign(db, item)
   db.events.push({ type: 'request_created', at, requestId: item.id, by: person.name })
-  writeDb(db)
+  await writeDb(db)
   response.status(201).json(item)
 })
-app.patch('/api/requests/:requestId', (request, response) => {
+writeRoute('patch', '/api/requests/:requestId', async (request, response) => {
   const { db, person } = request
   const item = db.requests.find((entry) => entry.id === request.params.requestId)
   if (!item) fail(404, 'Request not found')
@@ -311,15 +369,15 @@ app.patch('/api/requests/:requestId', (request, response) => {
       addEvent(item, nextStatus === 'picked_up' ? 'Person picked up' : 'Request completed', person.name, at)
     }
   }
-  writeDb(db)
+  await writeDb(db)
   response.json(item)
 })
-app.post('/api/emergency', allow('admin'), (request, response) => {
+writeRoute('post', '/api/emergency', allow('admin'), async (request, response) => {
   if (typeof request.body?.active !== 'boolean') fail(400, 'Emergency state must be true or false')
   const { db } = request
   db.emergency = request.body.active
   db.events.push({ type: db.emergency ? 'emergency_started' : 'emergency_stopped', at: stamp(), by: request.person.name })
-  writeDb(db)
+  await writeDb(db)
   response.json({ active: db.emergency })
 })
 app.use('/api', (_request, response) => response.status(404).json({ error: 'Endpoint not found' }))
@@ -343,16 +401,25 @@ const server = app.listen(port, host, () => {
   console.log(`Backend listening on http://localhost:${server.address().port}`)
 })
 let shuttingDown = false
-const shutdown = () => {
+const shutdown = (exitCode = 0) => {
   if (shuttingDown) return
   shuttingDown = true
+  delivery.stop()
   const deadline = setTimeout(() => { server.closeAllConnections(); process.exit(1) }, 10_000)
   deadline.unref()
-  server.close((error) => {
+  server.close(async (error) => {
+    await store.close().catch(() => {})
     clearTimeout(deadline)
     sessions.clear()
-    process.exit(error ? 1 : 0)
+    process.exit(error ? 1 : exitCode)
   })
 }
-process.on('SIGTERM', shutdown)
-process.on('SIGINT', shutdown)
+process.on('SIGTERM', () => shutdown())
+process.on('SIGINT', () => shutdown())
+if (store.kind === 'postgres') {
+  const monitor = setInterval(() => {
+    if (shuttingDown) return
+    void store.health().catch(() => { console.error('PostgreSQL connection unavailable; shutting down so the service can restart.'); shutdown(1) })
+  }, 10000)
+  monitor.unref()
+}

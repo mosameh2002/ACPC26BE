@@ -6,6 +6,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createECDH, randomBytes } from 'node:crypto'
 
 const serverFile = fileURLToPath(new URL('../src/server.js', import.meta.url))
 const seed = () => ({
@@ -43,7 +44,7 @@ async function fixture(t, data = seed(), entrypoint = serverFile, environment = 
   const start = () => {
     child = spawn(process.execPath, [entrypoint], {
       cwd: directory, windowsHide: true,
-      env: { ...process.env, NODE_ENV: 'test', PORT: '0', DATA_FILE: dataFile, TRUST_PROXY: '0', ...environment },
+      env: { ...process.env, NODE_ENV: 'test', DATABASE_URL: '', PGHOST: '', PORT: '0', DATA_FILE: dataFile, TRUST_PROXY: '0', ...environment },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     return new Promise((resolve, reject) => {
@@ -83,6 +84,48 @@ async function fixture(t, data = seed(), entrypoint = serverFile, environment = 
   }
   return { base, request, login, create, restart: async () => { await stop(); base = await start() }, readData: async () => JSON.parse(await fs.readFile(dataFile, 'utf8')) }
 }
+
+test('inboxes isolate recipients, mark only owned items, persist reads and expose no push secrets', async (t) => {
+  const { request, login, create, restart } = await fixture(t)
+  let admin = await login('admin'), usher = await login('usher'), mc = await login('male1')
+  const other = await login('usher2')
+  assert.equal((await request('/notifications/config')).status, 401)
+  const config = await request('/notifications/config', { token: mc }); assert.equal(config.body.enabled, true)
+  assert.equal('privateKey' in config.body, false)
+  assert.equal((await request('/notifications/subscribe', { method: 'POST', token: mc, body: { subscription: { endpoint: 'https://127.0.0.1/' } } })).status, 400)
+  await create(usher)
+  const inbox = (await request('/state', { token: mc })).body
+  assert.equal(inbox.notifications.length, 1); assert.equal(inbox.unreadNotificationCount, 1)
+  assert.equal(inbox.notifications[0].kind, 'assignment')
+  for (const field of ['pushKeys', 'subscriptions', 'outbox']) assert.equal(field in inbox, false)
+  assert.equal((await request('/state', { token: other })).body.notifications.length, 0)
+  const id = inbox.notifications[0].id
+  assert.equal((await request('/notifications/read', { method: 'POST', token: other, body: { ids: [id] } })).body.updated, 0)
+  assert.equal((await request('/notifications/read', { method: 'POST', token: mc, body: { ids: [id] } })).body.updated, 1)
+  await request('/emergency', { method: 'POST', token: admin, body: { active: true } })
+  await restart(); mc = await login('male1'); usher = await login('usher'); admin = await login('admin')
+  const later = (await request('/state', { token: mc })).body
+  assert.equal(later.notifications.length, 2); assert.equal(later.unreadNotificationCount, 1)
+  assert.equal((await request('/notifications/config', { token: mc })).body.publicKey, config.body.publicKey)
+  await request('/notifications/read', { method: 'POST', token: mc, body: { all: true } })
+  assert.equal((await request('/state', { token: mc })).body.unreadNotificationCount, 0)
+  assert.equal((await request('/state', { token: usher })).body.unreadNotificationCount, 1)
+  assert.equal((await request('/state', { token: admin })).body.notifications.filter((n) => n.kind === 'emergency').length, 0)
+})
+
+test('device subscriptions bind to one account and logout removes only that account on that device', async (t) => {
+  const { request, login, readData } = await fixture(t)
+  const first = await login('male1'), second = await login('male2')
+  const key = createECDH('prime256v1'); key.generateKeys()
+  const subscription = { endpoint: 'https://fcm.googleapis.com/fcm/send/test-device', keys: { p256dh: key.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') } }
+  for (const token of [first, second]) assert.equal((await request('/notifications/subscribe', { method: 'POST', token, body: { subscription } })).status, 200)
+  assert.equal((await readData()).subscriptions.length, 1)
+  assert.equal((await readData()).subscriptions[0].personId, 'male2')
+  await request('/logout', { method: 'POST', token: first, body: { pushEndpoint: subscription.endpoint } })
+  assert.equal((await readData()).subscriptions.length, 1)
+  await request('/logout', { method: 'POST', token: second, body: { pushEndpoint: subscription.endpoint } })
+  assert.equal((await readData()).subscriptions.length, 0)
+})
 
 test('sessions authenticate all data operations and never expose stored passcodes', async (t) => {
   const { request, login } = await fixture(t)

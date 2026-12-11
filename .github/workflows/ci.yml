@@ -1,13 +1,25 @@
-name: Backend tests
+name: Backend and deployment tests
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -16,3 +28,90 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+        env:
+          TEST_DATABASE_URL: postgres://postgres:ci-only@127.0.0.1:5432/postgres
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: acpc-movement-backend
+      - name: Read the pinned frontend commit
+        id: frontend
+        working-directory: acpc-movement-backend
+        run: |
+          ref="$(tr -d '[:space:]' < deploy/frontend.ref)"
+          grep -qF "acpc2026.git#$ref" compose.yaml || { echo 'compose.yaml and deploy/frontend.ref must pin the same commit' >&2; exit 1; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: mosameh2002/acpc2026
+          ref: ${{ steps.frontend.outputs.ref }}
+          path: acpc-movement-frontend
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci
+        working-directory: acpc-movement-backend
+      - name: Build and test the pinned frontend
+        working-directory: acpc-movement-frontend
+        run: |
+          npm ci
+          npm run build
+          npm run test:notifications
+          npx playwright install --with-deps chromium
+          npm run test:browser
+      - name: Responsive layouts
+        working-directory: acpc-movement-frontend
+        run: |
+          npm run dev -- --host 127.0.0.1 --port 5173 --strictPort > /tmp/acpc-vite.log 2>&1 &
+          curl --retry 20 --retry-connrefused --retry-delay 1 --fail --silent http://127.0.0.1:5173/ > /dev/null
+          ACPC_TEST_URL=http://127.0.0.1:5173 npm run test:responsive
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: acpc-ci
+      INITIAL_ADMIN_NAME: CI Admin
+      INITIAL_ADMIN_PASSCODE: "9357"
+      DB_PASSWORD: ci-only-app
+      DB_ADMIN_PASSWORD: ci-only-admin
+      APP_PORT: "18080"
+      DOMAIN: acpc.example.test
+      ACPC_DEPLOY_SMOKE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Validate Compose and HTTPS configuration
+        run: |
+          docker compose config --quiet
+          docker compose -f compose.yaml -f compose.https.yaml config --quiet
+          docker run --rm -e DOMAIN -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - name: Build and start the production deployment
+        run: docker compose up --build --detach --wait --wait-timeout 180
+      - name: Accounts and passcodes survive container replacement
+        run: |
+          node deploy/smoke.mjs create
+          docker compose down
+          docker compose up --detach --wait --wait-timeout 120
+      - name: Backup and restore recover deleted accounts
+        run: |
+          sh deploy/backup.sh
+          docker compose stop app
+          docker compose exec -T db psql -U postgres -d acpc -v ON_ERROR_STOP=1 -c "DELETE FROM mc_people WHERE data->>'role' <> 'admin'"
+          CONFIRM_RESTORE=acpc sh deploy/restore.sh "$(ls "$PWD"/backups/*.dump)"
+          docker compose up --detach --wait --wait-timeout 120
+          node deploy/smoke.mjs verify
+      - name: Container logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Remove CI containers and volumes
+        if: always()
+        run: docker compose down --volumes
