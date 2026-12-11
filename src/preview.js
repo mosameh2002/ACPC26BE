@@ -2,9 +2,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const frontend = fileURLToPath(new URL('../../acpc-movement-frontend/dist/index.html', import.meta.url))
-if (!fs.existsSync(frontend)) throw new Error('Build the frontend with npm run build before starting the preview.')
-
 // Keep local preview accounts and changes across restarts, separate from live data.
 const dataFile = process.env.DATA_FILE ? path.resolve(process.env.DATA_FILE) : fileURLToPath(new URL('../preview-data.json', import.meta.url))
 const passcodes = { admin: '3404', volunteer: '2613', usher: '2984' }
