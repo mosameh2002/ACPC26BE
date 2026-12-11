@@ -34,7 +34,8 @@ const deliverDue = () => {
 }
 const loginThrottle = vercel || process.env.NODE_ENV === 'production' ? store.loginThrottle || createLoginThrottle() : undefined
 const sessions = store.sessions || createMemorySessions()
-const sessionDuration = 12 * 60 * 60 * 1000
+// Devices stay signed in until logout, removal of the person, or 30 days.
+const sessionDuration = 30 * 24 * 60 * 60 * 1000
 const roles = ['admin', 'usher', 'volunteer']
 const genders = ['Male', 'Female']
 const needs = ['Smoking', 'Bathroom', 'Prayer']
