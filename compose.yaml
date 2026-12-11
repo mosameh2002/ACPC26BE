@@ -22,7 +22,7 @@ services:
       context: .
       target: runtime
       additional_contexts:
-        frontend: https://github.com/mosameh2002/acpc2026.git#b4ae72fb454426f8208b992dfc38eec4fb9430f7
+        frontend: https://github.com/mosameh2002/acpc2026.git#d9849d2739ff796c9c1ab2e8fad5f7e6396ed993
     image: acpc-movement:local
     init: true
     restart: unless-stopped
