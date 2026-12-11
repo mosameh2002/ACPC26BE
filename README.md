@@ -7,7 +7,23 @@
 
 **PostgreSQL خدمة على السيرفر، وليست ريبو ثالثًا.** المستخدمون والأكواد والطلبات والتنبيهات واشتراكات الأجهزة محفوظة في Docker volume مستقل. تحديث صورة التطبيق أو إعادة تشغيله لا يمسحهم. إدارة الأشخاص تتم من صفحة Admin نفسها.
 
-## نشر جديد على سيرفر Linux
+## التشغيل السريع على سيرفر Linux
+
+المطلوب: Git وDocker Engine مع Compose 2.17 أو أحدث، ودومين (أو subdomain) يشير إلى السيرفر.
+
+```sh
+git clone https://github.com/mosameh2002/ACPC26BE.git
+cd ACPC26BE
+sh deploy/install.sh mc.example.com
+```
+
+استبدل `mc.example.com` بالدومين الحقيقي. الأمر يجهّز `.env` بكلمات مرور وكود Admin عشوائيين، ويشغّل التطبيق وPostgreSQL وHTTPS. يحتاج المنفذين 80 و443.
+
+لو على السيرفر Nginx أو Caddy يعمل بالفعل، استخدم `sh deploy/install.sh --behind-proxy`، ثم وجّه الـproxy بـHTTPS إلى `http://127.0.0.1:8080` مع تمرير `X-Forwarded-For`.
+
+كود أول Admin: `grep INITIAL_ADMIN_PASSCODE .env`. للتحديث: `sh deploy/backup.sh && git pull --ff-only && sh deploy/install.sh`. البيانات والأكواد الموجودة لا تتغير.
+
+## النشر اليدوي خطوة بخطوة
 
 المطلوب: Docker Engine مع Compose **2.17 أو أحدث**، إنترنت لبناء الصور وإرسال Push، ودومين يشير للسيرفر. افتح 80 و443 للدومين. لا تفتح منفذ PostgreSQL للإنترنت.
 
