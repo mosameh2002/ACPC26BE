@@ -89,3 +89,30 @@ test('shared store applies remote deletions, keeps order and rolls back failed w
   await change(a, (db) => { db.emergency = true })
   assert.deepEqual(await ids(b), ['5', '4', '3', '2']); assert.equal(b.read().emergency, true)
 })
+
+test('a connection that breaks before any work is retried, and other errors are not', { skip }, async (t) => {
+  const url = await database(t)
+  const store = await openSharedStore({ DATABASE_URL: url })
+  t.after(() => store.close())
+  await store.serial(async () => store.save({ people: [], requests: [], emergency: false, events: [] }))
+  const { connect, query } = pg.Pool.prototype
+  const connectFailures = [], queryFailures = []
+  let connects = 0
+  pg.Pool.prototype.connect = function (callback) {
+    if (callback) return connect.call(this, callback)
+    connects += 1
+    return connectFailures.length ? Promise.reject(connectFailures.shift()) : connect.call(this)
+  }
+  pg.Pool.prototype.query = function (...args) { return queryFailures.length ? Promise.reject(queryFailures.shift()) : query.apply(this, args) }
+  try {
+    connectFailures.push(new Error('Connection terminated unexpectedly'))
+    await store.serial(async () => { const db = store.read(); db.emergency = true; await store.save(db) })
+    assert.equal(connects, 2); assert.equal(store.read().emergency, true)
+    connectFailures.push(Object.assign(new Error('permission denied'), { code: '42501' }))
+    await assert.rejects(store.serial(async () => {}), { code: '42501' })
+    assert.equal(connects, 3, 'Only a broken connection is retried')
+    queryFailures.push(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))
+    await store.refresh()
+    assert.equal(queryFailures.length, 0)
+  } finally { Object.assign(pg.Pool.prototype, { connect, query }) }
+})

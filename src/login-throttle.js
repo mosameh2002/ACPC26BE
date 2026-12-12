@@ -1,4 +1,4 @@
-// One bounded, process-local failure counter shared by all roles at each peer IP.
+// One bounded, process-local failure counter per key (the caller combines a role group and the peer IP).
 export function createLoginThrottle({ maxFailures = 10, windowMs = 15 * 60_000, maxEntries = 10_000, now = Date.now } = {}) {
   const failures = new Map()
   const secondsLeft = (expiresAt, current) => Math.max(1, Math.ceil((expiresAt - current) / 1000))
@@ -8,10 +8,10 @@ export function createLoginThrottle({ maxFailures = 10, windowMs = 15 * 60_000, 
     return entry
   }
   return {
-    retryAfter(ip) {
+    retryAfter(ip, limit = maxFailures) {
       const current = now()
       const entry = currentEntry(ip, current)
-      if (entry) return entry.count >= maxFailures ? secondsLeft(entry.expiresAt, current) : 0
+      if (entry) return entry.count >= limit ? secondsLeft(entry.expiresAt, current) : 0
       if (failures.size >= maxEntries) {
         let earliestExpiry = Infinity
         for (const [key, value] of failures) {

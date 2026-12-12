@@ -6,7 +6,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createECDH, randomBytes } from 'node:crypto'
+import { createECDH, randomBytes, randomUUID } from 'node:crypto'
 
 const serverFile = fileURLToPath(new URL('../src/server.js', import.meta.url))
 const seed = () => ({
@@ -578,4 +578,45 @@ test('availability resumes pending work and malformed inputs cannot mutate data'
   assert.equal((await request('/requests/missing', { method: 'PATCH', token: admin, body: { status: 'done' } })).status, 404)
   assert.equal((await request('/not-an-api', { token: admin })).status, 404)
   assert.deepEqual(await readData(), before)
+})
+
+test('state answers in a few bytes while a screen\'s own view is unchanged', async (t) => {
+  const { request, login, create } = await fixture(t)
+  const usher = await login('usher'), mc = await login('male1'), female = await login('female1')
+  const since = (version) => `/state?since=${encodeURIComponent(version)}`
+  const first = await request('/state', { token: mc }), quiet = await request('/state', { token: female })
+  assert.ok(first.body.version)
+  assert.deepEqual((await request(since(first.body.version), { token: mc })).body, { unchanged: true, version: first.body.version })
+  await create(usher)
+  const changed = await request(since(first.body.version), { token: mc })
+  assert.equal(changed.body.unchanged, undefined)
+  assert.equal(changed.body.requests.length, 1)
+  assert.notEqual(changed.body.version, first.body.version)
+  assert.deepEqual((await request(since(quiet.body.version), { token: female })).body, { unchanged: true, version: quiet.body.version }, 'Work for someone else leaves this view unchanged')
+  assert.equal((await request(since('stale'), { token: mc })).body.requests.length, 1)
+})
+
+test('a retried request with the same id is created once', async (t) => {
+  const { request, login, readData } = await fixture(t)
+  const usher = await login('usher'), other = await login('usher2')
+  const body = { id: randomUUID(), team: '77', gender: 'Male', need: 'Smoking' }
+  const first = await request('/requests', { method: 'POST', token: usher, body })
+  assert.equal(first.status, 201); assert.equal(first.body.id, body.id)
+  const retry = await request('/requests', { method: 'POST', token: usher, body })
+  assert.equal(retry.status, 200); assert.deepEqual(retry.body, first.body)
+  assert.equal((await readData()).requests.filter((item) => item.id === body.id).length, 1)
+  assert.equal((await request('/requests', { method: 'POST', token: other, body: { ...body, gender: 'Female' } })).status, 409)
+  for (const id of ['not-a-uuid', 42]) assert.equal((await request('/requests', { method: 'POST', token: usher, body: { ...body, id } })).status, 400)
+})
+
+test('staff typos on one shared venue address do not lock the venue out, while admin stays strict', async (t) => {
+  const { request } = await fixture(t, seed(), serverFile, { NODE_ENV: 'production' })
+  const attempt = (role, passcode) => request('/login', { method: 'POST', body: { role, passcode } })
+  for (let i = 0; i < 99; i += 1) assert.equal((await attempt(i % 2 ? 'usher' : 'volunteer', '0000')).status, 401)
+  assert.equal((await attempt('usher', 'usher-test')).status, 200)
+  assert.equal((await attempt('admin', 'admin-test')).status, 200, 'Admin attempts are counted separately')
+  assert.equal((await attempt('volunteer', '0000')).status, 401)
+  assert.equal((await attempt('usher', 'usher-test')).status, 429, 'A real flood is still stopped')
+  for (let i = 0; i < 10; i += 1) assert.equal((await attempt('admin', '0000')).status, 401)
+  assert.equal((await attempt('admin', 'admin-test')).status, 429)
 })

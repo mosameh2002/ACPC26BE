@@ -10,6 +10,10 @@ const BEGIN = `BEGIN; SET LOCAL statement_timeout = '15s'; SET LOCAL idle_in_tra
 const fields = Object.entries(collections)
 const LOAD = `SELECT (SELECT value FROM mc_revision WHERE id = 1) AS revision, (SELECT data FROM mc_metadata WHERE id = 1 AND rev > $1) AS metadata, ${fields.map(([field, table]) => `(SELECT json_build_object('count', count(*), 'rows', coalesce(json_agg(json_build_array(id, position, data)) FILTER (WHERE rev > $1), '[]'::json)) FROM ${table}) AS "${field}"`).join(', ')}`
 const hash = (token) => createHash('sha256').update(token).digest('hex')
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+// A connection that broke before doing any work: Neon waking a sleeping compute, restarting it, or a network blip.
+const connectionErrors = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN', 'ENOTFOUND', '08000', '08001', '08003', '08004', '08006', '57P01', '57P02', '57P03'])
+const brokenConnection = (error) => connectionErrors.has(error?.code) || /connection terminated|timeout exceeded when trying to connect|connection error|couldn't connect to compute/i.test(error?.message || '')
 
 export async function openSharedStore(env = process.env, { attach } = {}) {
   if (!env.DATABASE_URL) throw new Error('DATABASE_URL is required. Connect a PostgreSQL database to this project, then redeploy.')
@@ -17,12 +21,28 @@ export async function openSharedStore(env = process.env, { attach } = {}) {
   pool.on('error', () => { /* A broken idle connection is replaced on the next query. */ })
   attach?.(pool)
 
+  // Only a broken connection is retried: a transaction before it does any work, and plain queries,
+  // which are reads or writes that are safe to repeat. A change is never applied twice.
+  const retrying = async (attempt) => {
+    for (let tries = 1; ; tries += 1) {
+      try { return await attempt() } catch (error) {
+        if (tries >= 3 || !brokenConnection(error)) throw error
+        await delay(300 * tries)
+      }
+    }
+  }
+  const query = (text, values) => retrying(() => pool.query(text, values))
+  const begin = () => retrying(async () => {
+    const client = await pool.connect()
+    try { await client.query(BEGIN) } catch (error) { client.release(error); throw error }
+    return client
+  })
   const commit = async (client) => { await client.query('COMMIT'); client.committed = true }
   const inTransaction = async (action) => {
-    const client = await pool.connect()
+    const client = await begin()
     let broken
     client.committed = false
-    try { await client.query(BEGIN); return await action(client) }
+    try { return await action(client) }
     catch (error) { broken = error; throw error }
     finally {
       if (!client.committed) await client.query('ROLLBACK').catch((error) => { broken = error })
@@ -30,7 +50,7 @@ export async function openSharedStore(env = process.env, { attach } = {}) {
     }
   }
 
-  const exists = await pool.query("SELECT to_regclass('mc_login_failures') IS NOT NULL AS ready")
+  const exists = await query("SELECT to_regclass('mc_login_failures') IS NOT NULL AS ready")
   if (!exists.rows[0].ready) await inTransaction(async (client) => {
     await client.query('CREATE TABLE IF NOT EXISTS mc_metadata (id integer PRIMARY KEY CHECK (id = 1), data jsonb NOT NULL)')
     await client.query('ALTER TABLE mc_metadata ADD COLUMN IF NOT EXISTS rev bigint NOT NULL DEFAULT 0')
@@ -72,11 +92,11 @@ export async function openSharedStore(env = process.env, { attach } = {}) {
   let loading
   const ensure = async (revision) => {
     while (cache.revision < revision) {
-      loading ||= load(pool).finally(() => { loading = undefined })
+      loading ||= load({ query }).finally(() => { loading = undefined })
       await loading
     }
   }
-  await load(pool)
+  await load({ query })
 
   let transaction
   const save = async (state) => {
@@ -124,28 +144,29 @@ export async function openSharedStore(env = process.env, { attach } = {}) {
     read: () => structuredClone(cache.state),
     revision: () => cache.revision,
     save,
-    async refresh() { await ensure(Number((await pool.query('SELECT value FROM mc_revision WHERE id = 1')).rows[0].value)) },
+    async refresh() { await ensure(Number((await query('SELECT value FROM mc_revision WHERE id = 1')).rows[0].value)) },
     async health() { await this.refresh() },
     async close() { await queue; await pool.end() },
     sessions: {
       async get(token) {
-        const row = (await pool.query('SELECT r.value, s.person_id, s.expires_at FROM mc_revision r LEFT JOIN mc_sessions s ON s.id = $1 AND s.expires_at > now() WHERE r.id = 1', [hash(token)])).rows[0]
+        const row = (await query('SELECT r.value, s.person_id, s.expires_at FROM mc_revision r LEFT JOIN mc_sessions s ON s.id = $1 AND s.expires_at > now() WHERE r.id = 1', [hash(token)])).rows[0]
         await ensure(Number(row.value))
         return row.person_id ? { personId: row.person_id, expiresAt: row.expires_at.getTime() } : undefined
       },
       async create(token, { personId, expiresAt }) {
-        await pool.query('WITH expired AS (DELETE FROM mc_sessions WHERE expires_at <= now()) INSERT INTO mc_sessions VALUES ($1, $2, $3)', [hash(token), personId, new Date(expiresAt)])
+        // A retried insert of the same random token is harmless.
+        await query('WITH expired AS (DELETE FROM mc_sessions WHERE expires_at <= now()) INSERT INTO mc_sessions VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING', [hash(token), personId, new Date(expiresAt)])
       },
-      async delete(token) { await pool.query('DELETE FROM mc_sessions WHERE id = $1', [hash(token)]) },
-      async deletePeople(ids) { await pool.query('DELETE FROM mc_sessions WHERE person_id = ANY($1::text[])', [ids]) },
+      async delete(token) { await query('DELETE FROM mc_sessions WHERE id = $1', [hash(token)]) },
+      async deletePeople(ids) { await query('DELETE FROM mc_sessions WHERE person_id = ANY($1::text[])', [ids]) },
     },
     loginThrottle: {
-      async retryAfter(ip) {
-        const row = (await pool.query('SELECT ceil(extract(epoch FROM expires_at - now()))::integer AS seconds FROM mc_login_failures WHERE ip = $1 AND expires_at > now() AND count >= 10', [ip])).rows[0]
+      async retryAfter(ip, limit = 10) {
+        const row = (await query('SELECT ceil(extract(epoch FROM expires_at - now()))::integer AS seconds FROM mc_login_failures WHERE ip = $1 AND expires_at > now() AND count >= $2', [ip, limit])).rows[0]
         return row ? Math.max(1, row.seconds) : 0
       },
       async recordFailure(ip) {
-        await pool.query(`INSERT INTO mc_login_failures AS f VALUES ($1, 1, now() + interval '15 minutes') ON CONFLICT (ip) DO UPDATE SET count = CASE WHEN f.expires_at > now() THEN f.count + 1 ELSE 1 END, expires_at = CASE WHEN f.expires_at > now() THEN f.expires_at ELSE EXCLUDED.expires_at END`, [ip])
+        await query(`INSERT INTO mc_login_failures AS f VALUES ($1, 1, now() + interval '15 minutes') ON CONFLICT (ip) DO UPDATE SET count = CASE WHEN f.expires_at > now() THEN f.count + 1 ELSE 1 END, expires_at = CASE WHEN f.expires_at > now() THEN f.expires_at ELSE EXCLUDED.expires_at END`, [ip])
       },
     },
   }

@@ -2,7 +2,7 @@ import express from 'express'
 import cors from 'cors'
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomBytes, randomInt, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { projectDirectory } from './config.js'
 import { createLoginThrottle } from './login-throttle.js'
 import { openStore } from './storage.js'
@@ -158,13 +158,17 @@ app.get('/api/health', async (_request, response) => {
 })
 app.post('/api/login', async (request, response, next) => {
   if (loginThrottle) {
+    // A venue Wi-Fi can put everyone behind one address: staff typos must not lock the whole venue
+    // out, while the single admin passcode keeps a strict limit.
     const ip = request.ip || request.socket.remoteAddress || 'unknown'
-    const retryAfter = await loginThrottle.retryAfter(ip)
+    const group = request.body?.role === 'admin' ? 'admin' : 'staff'
+    const key = `${group}:${ip}`
+    const retryAfter = await loginThrottle.retryAfter(key, group === 'admin' ? 10 : 100)
     if (retryAfter) {
       response.setHeader('Retry-After', String(retryAfter))
       return response.status(429).json({ error: 'Too many failed sign-in attempts. Please wait and try again.' })
     }
-    request.recordLoginFailure = () => loginThrottle.recordFailure(ip)
+    request.recordLoginFailure = () => loginThrottle.recordFailure(key)
   }
   next()
 }, async (request, response) => {
@@ -235,7 +239,12 @@ app.get('/api/state', async (request, response) => {
   const people = person.role === 'admin' ? db.people : db.people.filter((item) => item.id === person.id || requests.some((entry) => entry.volunteerId === item.id))
   const own = (db.notifications || []).filter((n) => n.personId === person.id)
   const notifications = own.slice(-50).reverse().map(({ personId: _personId, ...n }) => n)
-  response.json({ people: people.map(personView), requests, emergency: Boolean(db.emergency), notifications, unreadNotificationCount: own.filter((n) => !n.readAt).length })
+  const state = { people: people.map(personView), requests, emergency: Boolean(db.emergency), notifications, unreadNotificationCount: own.filter((n) => !n.readAt).length }
+  // Every open screen checks every few seconds. When this person's view has not changed, answer in a few
+  // bytes instead of resending it: that keeps a full contest day inside free hosting's transfer allowance.
+  const version = createHash('sha1').update(JSON.stringify(state)).digest('base64url')
+  if (request.query.since === version) return response.json({ unchanged: true, version })
+  response.json({ ...state, version })
 })
 app.get('/api/notifications/config', async (_request, response) => {
   response.json({ enabled: true, publicKey: await ensurePushKeys(store) })
@@ -356,9 +365,17 @@ writeRoute('post', '/api/requests', allow('admin', 'usher'), async (request, res
   if (!needs.includes(body.need)) fail(400, 'Invalid request type')
   if (body.needsWudhu !== undefined && typeof body.needsWudhu !== 'boolean') fail(400, 'Wudhu must be true or false')
   if (body.needsWudhu === true && body.need !== 'Prayer') fail(400, 'Wudhu is available only with Prayer')
+  // The screen sends its own id, so a retry after a lost response returns the request instead of a duplicate.
+  const id = body.id ?? randomUUID()
+  if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) fail(400, 'Invalid request id')
+  const existing = db.requests.find((entry) => entry.id === id)
+  if (existing) {
+    if (existing.createdById !== person.id) fail(409, 'This request id is already in use')
+    return response.json(existing)
+  }
   const at = stamp()
   const item = {
-    id: randomUUID(), team, gender: body.gender, need: body.need, needsWudhu: body.needsWudhu ?? false, personCount: 1,
+    id, team, gender: body.gender, need: body.need, needsWudhu: body.needsWudhu ?? false, personCount: 1,
     status: 'pending', createdAt: at, createdById: person.id,
     events: [{ type: 'Request created', at, by: person.name }],
   }
