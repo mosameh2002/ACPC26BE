@@ -294,6 +294,27 @@ test('assignment validation rejects wrong gender, unavailability, and edits afte
   assert.equal((await request(`/requests/${first.id}`, { method: 'PATCH', token: admin, body: { status: 'cancelled' } })).body.status, 'cancelled')
 })
 
+test('a manual assignment never goes past the capacity the admin set', async (t) => {
+  const { request, login, create } = await fixture(t)
+  const admin = await login('admin')
+  const first = await create(admin), second = await create(admin), waiting = await create(admin)
+  assert.deepEqual([first.volunteerId, second.volunteerId, waiting.status], ['male1', 'male2', 'pending'])
+  const assign = (item, volunteerId) => request(`/requests/${item.id}`, { method: 'PATCH', token: admin, body: { volunteerId } })
+  const busy = await assign(waiting, 'male1')
+  assert.equal(busy.status, 409); assert.equal(busy.body.error, 'First Volunteer is already busy. Choose another volunteer or raise their capacity.')
+  assert.equal((await assign(second, 'male1')).status, 409)
+  assert.equal((await assign(first, 'male1')).status, 200, 'Keeping the same volunteer is not an extra assignment')
+  const raise = (capacity) => request('/people/male1', { method: 'PATCH', token: admin, body: { capacity } })
+  assert.equal((await raise(2)).status, 200)
+  const state = async () => (await request('/state', { token: admin })).body.requests
+  assert.equal((await state()).find((item) => item.id === waiting.id).volunteerId, 'male1', 'The raised capacity takes the waiting request first')
+  assert.equal((await assign(second, 'male1')).status, 409)
+  assert.equal((await raise(3)).status, 200)
+  assert.equal((await assign(second, 'male1')).body.volunteerId, 'male1')
+  assert.equal((await assign(second, null)).body.status, 'pending')
+  assert.equal((await assign(second, 'male2')).body.volunteerId, 'male2')
+})
+
 test('Prayer optionally includes Wudhu and admin reassignment preserves the request and audit trail', async (t) => {
   const { request, login, create, readData } = await fixture(t)
   const admin = await login('admin')
@@ -318,6 +339,9 @@ test('Prayer optionally includes Wudhu and admin reassignment preserves the requ
   assert.deepEqual(await readData(), beforeInvalid)
   const updateAssignment = (volunteerId) => request(`/requests/${prayerWithWudhu.id}`, { method: 'PATCH', token: admin, body: { volunteerId } })
   assert.equal((await updateAssignment('female1')).status, 400)
+  // First Volunteer already has a request: the admin raises the capacity before giving them another one.
+  assert.equal((await updateAssignment('male1')).status, 409)
+  assert.equal((await request('/people/male1', { method: 'PATCH', token: admin, body: { capacity: 4 } })).status, 200)
   const reassigned = await updateAssignment('male1')
   assert.equal(reassigned.status, 200)
   assert.equal(reassigned.body.volunteerId, 'male1')

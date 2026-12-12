@@ -83,10 +83,11 @@ const addEvent = (item, type, by, at = stamp()) => {
   item.events ??= []
   item.events.push({ type, at, by })
 }
+// Active requests a volunteer is handling now.
+const workload = (db, person) => db.requests.filter((entry) => entry.volunteerId === person.id && activeStatuses.includes(entry.status)).length
 const autoAssign = (db, item) => {
-  const workload = (person) => db.requests.filter((entry) => entry.volunteerId === person.id && activeStatuses.includes(entry.status)).length
-  const candidates = db.people.filter((person) => person.role === 'volunteer' && person.available && person.gender === item.gender && workload(person) < capacityOf(person))
-  candidates.sort((a, b) => workload(a) - workload(b))
+  const candidates = db.people.filter((person) => person.role === 'volunteer' && person.available && person.gender === item.gender && workload(db, person) < capacityOf(person))
+  candidates.sort((a, b) => workload(db, a) - workload(db, b))
   if (!candidates.length) return
   item.volunteerId = candidates[0].id
   item.status = 'assigned'
@@ -405,6 +406,8 @@ writeRoute('patch', '/api/requests/:requestId', async (request, response) => {
       if (!volunteer) fail(400, 'Volunteer not found')
       if (volunteer.gender !== item.gender) fail(400, 'Volunteer gender must match the request')
       if (!volunteer.available) fail(409, 'Volunteer is currently unavailable')
+      // Like automatic assignment, a manual one never goes past the capacity the admin set.
+      if (volunteer.id !== item.volunteerId && workload(db, volunteer) >= capacityOf(volunteer)) fail(409, `${volunteer.name} is already busy. Choose another volunteer or raise their capacity.`)
       item.volunteerId = volunteerId
       item.status = 'assigned'
       item.assignedAt = at
