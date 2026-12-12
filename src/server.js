@@ -48,7 +48,10 @@ const cleanText = (value, field, maxLength = 100) => {
   }
   return value.trim()
 }
-const personView = ({ id, name, gender, role, available }) => ({ id, name, gender, role, available: Boolean(available) })
+// How many active requests a volunteer takes automatically. Only an admin raises it.
+const maxCapacity = 10
+const capacityOf = (person) => Number.isInteger(person.capacity) && person.capacity >= 1 && person.capacity <= maxCapacity ? person.capacity : 1
+const personView = ({ id, name, gender, role, available, capacity }) => ({ id, name, gender, role, available: Boolean(available), ...(role === 'volunteer' ? { capacity: capacityOf({ capacity }) } : {}) })
 const readDb = () => {
   const db = store.read()
   if (!Array.isArray(db.people) || !Array.isArray(db.requests)) throw new Error('Invalid data file')
@@ -82,7 +85,7 @@ const addEvent = (item, type, by, at = stamp()) => {
 }
 const autoAssign = (db, item) => {
   const workload = (person) => db.requests.filter((entry) => entry.volunteerId === person.id && activeStatuses.includes(entry.status)).length
-  const candidates = db.people.filter((person) => person.role === 'volunteer' && person.available && person.gender === item.gender)
+  const candidates = db.people.filter((person) => person.role === 'volunteer' && person.available && person.gender === item.gender && workload(person) < capacityOf(person))
   candidates.sort((a, b) => workload(a) - workload(b))
   if (!candidates.length) return
   item.volunteerId = candidates[0].id
@@ -312,10 +315,26 @@ writeRoute('post', '/api/people/bulk-delete', allow('admin'), async (request, re
   await removePeople(request.db, personIds, request.person, true)
   response.json({ deleted: personIds.length, personIds })
 })
+app.get('/api/people/:personId/passcode', allow('admin'), (request, response) => {
+  const person = request.db.people.find((item) => item.id === request.params.personId)
+  if (!person) fail(404, 'Person not found')
+  response.json({ id: person.id, passcode: String(person.passcode) })
+})
 writeRoute('patch', '/api/people/:personId', async (request, response) => {
   const { db, person: actor } = request
   const person = db.people.find((item) => item.id === request.params.personId)
   if (!person) fail(404, 'Person not found')
+  if (request.body && Object.hasOwn(request.body, 'capacity')) {
+    if (actor.role !== 'admin') fail(403, 'Only an admin can change capacity')
+    if (person.role !== 'volunteer') fail(400, 'Capacity applies to volunteers only')
+    const capacity = request.body.capacity
+    if (!Number.isInteger(capacity) || capacity < 1 || capacity > maxCapacity) fail(400, `Capacity must be a whole number from 1 to ${maxCapacity}`)
+    person.capacity = capacity
+    db.events.push({ type: 'capacity_changed', at: stamp(), personId: person.id, capacity, by: actor.name })
+    assignPending(db)
+    await writeDb(db)
+    return response.json(personView(person))
+  }
   if (actor.role !== 'admin' && !(actor.role === 'volunteer' && actor.id === person.id)) fail(403, 'You do not have permission for this action')
   if (person.role !== 'volunteer') fail(400, 'Availability applies to volunteers only')
   if (typeof request.body?.available !== 'boolean') fail(400, 'Availability must be true or false')
@@ -394,6 +413,8 @@ writeRoute('patch', '/api/requests/:requestId', async (request, response) => {
       else item.doneAt = at
       addEvent(item, nextStatus === 'picked_up' ? 'Person picked up' : 'Request completed', person.name, at)
     }
+    // A finished or cancelled request frees capacity; waiting requests are offered oldest first.
+    if (['done', 'cancelled'].includes(item.status)) assignPending(db)
   }
   await writeDb(db)
   response.json(item)

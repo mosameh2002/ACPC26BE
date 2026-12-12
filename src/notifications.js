@@ -13,7 +13,8 @@ export function addNotifications(previous, next, actorId) {
   const add = (ids, kind, title, body, requestId) => {
     for (const personId of new Set(ids.filter(Boolean))) {
       const key = `${personId}:${kind}:${requestId || ''}`
-      if (!people.has(personId) || personId === actorId || emitted.has(key)) continue
+      // Volunteers never assign themselves: a new task still reaches one whose own Done or Available made room for it.
+      if (!people.has(personId) || (personId === actorId && kind !== 'assignment') || emitted.has(key)) continue
       emitted.add(key)
       const item = { id: randomUUID(), personId, kind, title, body, createdAt, ...(requestId ? { requestId } : {}) }
       next.notifications.push(item)

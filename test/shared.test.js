@@ -46,8 +46,9 @@ test('several instances share one database without losing writes, sessions or lo
 
   const usher = (await login(b, 'usher', added[0].body.passcode)).body.token
   const created = await Promise.all(Array.from({ length: 20 }, (_, i) => (i % 2 ? a : b).api('/requests', { method: 'POST', token: usher, body: { team: String(i), gender: 'Male', need: 'Bathroom' } })))
-  assert.equal(new Set(created.map((result) => result.body.volunteerId)).size, 18, 'Load is balanced from the latest data on every instance')
-  const request = created[0].body, volunteer = added.find((result) => result.body.id === request.volunteerId).body
+  const assigned = created.filter((result) => result.body.volunteerId)
+  assert.equal(assigned.length, 18); assert.equal(new Set(assigned.map((result) => result.body.volunteerId)).size, 18, 'One request per volunteer, from the latest data on every instance')
+  const request = assigned[0].body, volunteer = added.find((result) => result.body.id === request.volunteerId).body
   const mc = (await login(a, 'volunteer', volunteer.passcode)).body.token
   assert.equal((await b.api('/state', { token: mc })).body.notifications.filter((n) => n.requestId === request.id).length, 1)
   const picked = await Promise.all([a, b].map((target) => target.api(`/requests/${request.id}`, { method: 'PATCH', token: mc, body: { status: 'picked_up' } })))

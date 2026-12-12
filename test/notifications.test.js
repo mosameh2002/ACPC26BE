@@ -23,6 +23,14 @@ test('notifications follow the request recipient, suppress the actor, and do not
   assert.equal(done.notifications.filter((n) => n.kind === 'done').length, 2)
   assert.equal(done.notifications.some((n) => n.personId === 'other'), false)
 })
+test('a volunteer whose Done makes room is still told about the next task the system gives them', () => {
+  const previous = seed()
+  previous.requests.push(movement(), { ...movement(), id: 'r2', team: '7', volunteerId: undefined, status: 'pending' })
+  const next = structuredClone(previous)
+  next.requests[0].status = 'done'; Object.assign(next.requests[1], { volunteerId: 'mc', status: 'assigned' })
+  addNotifications(previous, next, 'mc')
+  assert.deepEqual(next.notifications.map((n) => [n.personId, n.kind, n.requestId]), [['usher', 'done', 'r'], ['admin', 'done', 'r'], ['mc', 'assignment', 'r2'], ['usher', 'assignment_updated', 'r2']])
+})
 test('emergency copy matches each role and deleted recipients lose notifications and queued delivery', () => {
   const previous = seed(), next = structuredClone(previous); next.emergency = true; addNotifications(previous, next, 'admin')
   assert.equal(next.notifications.length, 4)
