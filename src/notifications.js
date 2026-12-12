@@ -25,12 +25,13 @@ export function addNotifications(previous, next, actorId) {
   for (const r of next.requests) {
     const old = oldRequests.get(r.id)
     const team = `Team ${r.team}`
-    const details = `${r.gender} · ${needLabel(r)}`
+    const count = r.personCount ?? 1
+    const details = `${r.gender} · ${needLabel(r)} · ${count} participant${count === 1 ? '' : 's'}${r.note ? `. Note: “${r.note}”` : ''}`
     if (!old) add(admins, 'request_created', `${team} needs assistance`, `${details}. ${r.volunteerId ? 'A volunteer has been assigned.' : 'Waiting for an available volunteer.'}`, r.id)
     if ((!old || old.volunteerId !== r.volunteerId) && !['done', 'cancelled'].includes(r.status)) {
       if (old?.volunteerId) add([old.volunteerId], 'assignment_removed', `${team}: assignment updated`, 'This request is no longer assigned to you. Please check your current tasks.', r.id)
       if (r.volunteerId) {
-        add([r.volunteerId], 'assignment', `New task: ${team}`, `${details}. Meet the participant, then mark Pick up.`, r.id)
+        add([r.volunteerId], 'assignment', `New task: ${team}`, `${details}. Meet the ${count === 1 ? 'participant' : 'participants'}, then mark Pick up.`, r.id)
         add([r.createdById], 'assignment_updated', `${team}: volunteer assigned`, `${people.get(r.volunteerId)?.name || 'An MC volunteer'} will handle this request. Follow its progress in My recent requests.`, r.id)
       } else if (old?.volunteerId) add([r.createdById, ...admins], 'assignment_updated', `${team}: waiting for a volunteer`, 'The previous assignment was removed. The request is waiting for an available MC volunteer.', r.id)
     }

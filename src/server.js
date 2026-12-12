@@ -39,6 +39,9 @@ const sessionDuration = 30 * 24 * 60 * 60 * 1000
 const roles = ['admin', 'usher', 'volunteer']
 const genders = ['Male', 'Female']
 const needs = ['Smoking', 'Bathroom', 'Prayer']
+// One request moves one to three participants of a team; the usher may add a short note for the volunteer.
+const maxParticipants = 3
+const maxNoteLength = 200
 const activeStatuses = ['pending', 'assigned', 'picked_up']
 const stamp = () => new Date().toISOString()
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }) }
@@ -366,6 +369,12 @@ writeRoute('post', '/api/requests', allow('admin', 'usher'), async (request, res
   if (!needs.includes(body.need)) fail(400, 'Invalid request type')
   if (body.needsWudhu !== undefined && typeof body.needsWudhu !== 'boolean') fail(400, 'Wudhu must be true or false')
   if (body.needsWudhu === true && body.need !== 'Prayer') fail(400, 'Wudhu is available only with Prayer')
+  // Screens opened before this choice existed send no count: they mean one participant.
+  const personCount = body.personCount === undefined ? 1 : body.personCount
+  if (!Number.isInteger(personCount) || personCount < 1 || personCount > maxParticipants) fail(400, 'Choose 1, 2 or 3 participants')
+  if (body.note != null && typeof body.note !== 'string') fail(400, 'Note must be text')
+  const note = (body.note ?? '').replace(/\r\n?/g, '\n').trim()
+  if (note.length > maxNoteLength) fail(400, `Note must be at most ${maxNoteLength} characters`)
   // The screen sends its own id, so a retry after a lost response returns the request instead of a duplicate.
   const id = body.id ?? randomUUID()
   if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) fail(400, 'Invalid request id')
@@ -376,7 +385,7 @@ writeRoute('post', '/api/requests', allow('admin', 'usher'), async (request, res
   }
   const at = stamp()
   const item = {
-    id, team, gender: body.gender, need: body.need, needsWudhu: body.needsWudhu ?? false, personCount: 1,
+    id, team, gender: body.gender, need: body.need, needsWudhu: body.needsWudhu ?? false, personCount, ...(note ? { note } : {}),
     status: 'pending', createdAt: at, createdById: person.id,
     events: [{ type: 'Request created', at, by: person.name }],
   }

@@ -13,7 +13,7 @@ test('notifications follow the request recipient, suppress the actor, and do not
   const previous = seed(), next = structuredClone(previous)
   next.requests.push(movement()); addNotifications(previous, next, 'usher')
   assert.deepEqual(next.notifications.map((n) => [n.personId, n.kind]), [['admin', 'request_created'], ['mc', 'assignment']])
-  assert.match(next.notifications[1].body, /Prayer \+ Wudhu/)
+  assert.equal(next.notifications[1].body, 'Male · Prayer + Wudhu · 1 participant. Meet the participant, then mark Pick up.')
   const again = structuredClone(next); addNotifications(next, again, 'admin'); assert.deepEqual(again.notifications, next.notifications)
   const reassigned = structuredClone(next); reassigned.requests[0].volunteerId = 'mc2'; addNotifications(next, reassigned, 'admin')
   assert.deepEqual(reassigned.notifications.slice(2).map((n) => [n.personId, n.kind]), [['mc', 'assignment_removed'], ['mc2', 'assignment'], ['usher', 'assignment_updated']])

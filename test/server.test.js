@@ -315,6 +315,28 @@ test('a manual assignment never goes past the capacity the admin set', async (t)
   assert.equal((await assign(second, 'male2')).body.volunteerId, 'male2')
 })
 
+test('a request moves one to three participants and may carry a note for the volunteer', async (t) => {
+  const { request, login, create, readData } = await fixture(t)
+  const admin = await login('admin'), usher = await login('usher'), volunteer = await login('male2')
+  const single = await create(usher)
+  assert.equal(single.personCount, 1, 'A screen that sends no count means one participant')
+  assert.equal('note' in single, false)
+  const group = await create(usher, { personCount: 3, note: '  Seat B12,\r\nuses crutches  ' })
+  assert.equal(group.personCount, 3); assert.equal(group.note, 'Seat B12,\nuses crutches')
+  assert.equal(group.volunteerId, 'male2')
+  assert.equal('note' in (await create(usher, { personCount: 2, note: '   ' })), false)
+  const before = await readData()
+  for (const body of [{ personCount: 0 }, { personCount: 4 }, { personCount: '2' }, { personCount: 1.5 }, { personCount: null }, { note: 5 }, { note: 'x'.repeat(201) }]) {
+    assert.equal((await request('/requests', { method: 'POST', token: usher, body: { team: '9', gender: 'Male', need: 'Bathroom', ...body } })).status, 400)
+  }
+  assert.deepEqual(await readData(), before)
+  const task = (await request('/state', { token: volunteer })).body.requests.find((item) => item.id === group.id)
+  assert.deepEqual([task.personCount, task.note], [3, 'Seat B12,\nuses crutches'])
+  const inbox = async (token) => (await request('/state', { token })).body.notifications.find((item) => item.requestId === group.id)
+  assert.equal((await inbox(admin)).body, 'Male · Bathroom · 3 participants. Note: “Seat B12,\nuses crutches”. A volunteer has been assigned.')
+  assert.equal((await inbox(volunteer)).body, 'Male · Bathroom · 3 participants. Note: “Seat B12,\nuses crutches”. Meet the participants, then mark Pick up.')
+})
+
 test('Prayer optionally includes Wudhu and admin reassignment preserves the request and audit trail', async (t) => {
   const { request, login, create, readData } = await fixture(t)
   const admin = await login('admin')
